@@ -1,0 +1,12 @@
+{
+  "baseImage": "deepseek-up-t-orca-base:latest",
+  "authImage": "deepseek-up-t-orca-auth:latest",
+  "authSourceImage": "deepseek-up-t-orca-base:latest",
+  "sshUser": "orca",
+  "projectRoot": "/workspace/deepseek-up-T",
+  "repoUrl": "https://github.com/raoziqiang/deepseek-up-T.git",
+  "repoRef": "main",
+  "baseImageId": "sha256:4a427ccf32eb15988cd76d8d3ead986e3c98304fe59006c25e32329d944e8e14",
+  "authImageId": "sha256:a88339f4fe839905a60121d779ea2f7c84f365b6f99c68dfefbcc048fe278b4c",
+  "authSourceImageId": "sha256:4a427ccf32eb15988cd76d8d3ead986e3c98304fe59006c25e32329d944e8e14"
+}
