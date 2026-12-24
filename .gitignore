@@ -39,3 +39,8 @@ state/candidate/
 
 # 插件运行时心跳：每次加载重写，含本机 pid 与绝对路径，是「这一刻」的证据而不是源码
 plugins/dsh-up-t/.runtime/
+
+# Orca per-workspace local Docker SSH keys & build seed (machine-local, never commit)
+scripts/orca-vm/.ssh/
+scripts/orca-vm/.seed.bundle
+
