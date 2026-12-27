@@ -23,18 +23,19 @@ L3 改动会被 Harness 升级覆盖。如果改动只存在于「某次跑过�
 
 ```yaml
 id: T1-whale-splash                 # 必填，也是 install.mjs --decl 的定位键
-name: 启动窗口画卷鲸鱼动画 + 桌面挂件 + 视觉模型自动路由
+name: 启动窗口动画 + 桌面挂件
 track: T1
 
 target:
   archive: resources/app.asar
   entries:
     - path: renderer/welcome.html
-      action: replace               # replace | patch | insert
-      source: ../vendor/whale/materials/renderer/welcome.html   # 相对本声明文件
+      action: patch
+      source: archive
+      patcher: vendor/whale/patch-welcome.mjs
     - path: lib/main.js
       action: patch                 # 锚点替换
-      source: ../../.probe/main.js  # 原版缓存（从安装包抽出，不入库）
+      source: archive
       patcher: vendor/whale/patch-main.mjs
     - path: lib/welcome/whale-animation.js
       action: insert
@@ -42,7 +43,7 @@ target:
       bundler: vendor/whale/bundle.mjs   # 插入前先过一遍打包器
 
 verify:
-  expect_diff_entries: 13           # 必填：asar-verify --expect 的期望值（当前 T1 声明的值是 13）
+  expect_diff_entries: 3            # 这个示例列了 3 项，完整的 T1 声明有 14 项
   syntax_check:                     # 落盘前逐项 node --check
     - lib/main.js
 
@@ -61,15 +62,13 @@ notes: |
 | `patch` | 在**原版**上做锚点替换 | 原版会随 Harness 升级变化，必须每次都从当次原版重新打 |
 | `insert` | 归档里本来没有，新增 | 新增条目是差异计数里最容易算漏的一类 |
 
-`patch` 的 `source` 指**原版缓存**（`.probe/main.js` 这类），不是生成物——
-生成物在 `--out` 的暂存位，是可丢弃的。
-
-`source` 一律相对**声明文件所在目录**解析。素材分两类，这决定了「一份全新 clone 能不能构建」：
+`action: patch` 可用 `source: archive`，构建时从选中的原版归档读取同名条目，
+再交给 `patcher`。其它 `source` 路径相对声明文件所在目录解析。
 
 | 素材 | 放哪 | 为什么 |
 | --- | --- | --- |
 | **本项目手写的**（替换页、新增的脚本/CSS、动画模块源） | `vendor/whale/materials/`，**入库** | 手写的，丢了就没了 |
-| **`action: patch` 的原版缓存**（上游文件） | `../.probe/`，**不入库** | 可从任意一份 `app.asar` 原样重抽：`node vendor/asar/list.mjs --get <归档内路径> <目标>`；且构建时逐字节校验与当前归档一致，不一致就直接报错 |
+| **原版条目** | 构建时生成在 `state/staged/tree/.original/` | `source: archive` 自动读取，旧声明中的外部文件仍需通过逐字节校验 |
 
 ## 规则
 
@@ -80,11 +79,14 @@ notes: |
    **原样复制**的就是 `node vendor/whale/install.mjs --rollback`，一条还要再加个参数才能跑的救急命令，
    等于在最需要它的时候先失败一次。回滚也可以**先演练**（不退出 Harness、不动在用安装包）：
    `node vendor/whale/install.mjs --rollback --to state/cmp/rollback-rehearsal.asar`。
-4. 手写素材放 `vendor/whale/materials/`（入库）；`action: patch` 的原版缓存放 `../.probe/`（不入库，可重抽）；
+4. 手写素材放 `vendor/whale/materials/`（入库）。
    构建的中间产物在 `state/staged/tree/`、整包在 `state/staged/app.asar`（均已 gitignore，可重建）。不要放这里。
 5. **声明读不到就报错，不要默认值。** 缺 `expect_diff_entries` 时宁可失败退出。
 
 ## 两类声明：L3 与 L0
+
+L0 片段可用 `# requires-bundle: 包名` 记录依赖。升级检测会核对实际的 bundle 清单、包名、
+`disabled` 和配置内容。具体包的版本兼容性由 `precheck` 检查。
 
 这个目录下的 `*.yml` 有两种，靠**有没有 `target.archive`** 区分（`dsht upgrade` 也是这么判的）：
 

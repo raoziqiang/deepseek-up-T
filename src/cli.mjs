@@ -558,17 +558,21 @@ async function cmdUpgrade({ flags }) {
   const r = await runUpgradeCheck({ hash: !flags.has('--no-hash') });
   const stageIds = [...r.needsReapply, ...(r.neverApplied ?? [])];
   const stage = flags.has('--stage') ? runStageBuild(r, stageIds, flags.has('--json')) : null;
+  // 构建成功后，原始归档仍与基线不同。保留 verdict 供报告，退出码反映本次操作。
+  const ok = stage?.attempted
+    ? stage.ok && r.l0Drift.length === 0 && !r.patches.some((p) => p.state === 'error')
+    : r.ok && stage?.ok !== false;
 
   if (flags.has('--json')) {
     const { patches, ...rest } = r;
     process.stdout.write(`${JSON.stringify({
       ...rest,
+      ok,
       patches: patches.map((p) => ({ ...p, staleSources: p.staleSources })),
       plan: reapplyPlan(stageIds),
       staged: stage,
     }, null, 2)}\n`);
-    if (stage && !stage.ok) return 1;
-    return r.ok ? 0 : 1;
+    return ok ? 0 : 1;
   }
 
   console.log(`deepseek-up-T · 升级检测   profile=${r.current.profile}`);
@@ -618,7 +622,8 @@ async function cmdUpgrade({ flags }) {
     const tag = p.state === 'applied' ? TAG.ok : p.state === 'error' ? TAG.error : TAG.warn;
     console.log(`  ${tag} ${pad(p.id, 22)} ${pad(p.name, 26)} ${L0_LABEL[p.state] ?? p.state}`);
     if (p.state === 'drift') {
-      console.log('         ↳ 声明与现场不一致，说明有人直接改了 cordis.patch.yml 而没回头改声明：');
+      console.log('         ↳ 声明与当前配置存在差异');
+      for (const difference of p.differences) console.log(`             ${difference}`);
       for (const l of p.declConfig ?? []) console.log(`             声明  ${l}`);
       for (const l of p.liveConfig ?? []) console.log(`             现场  ${l}`);
     }
@@ -680,9 +685,13 @@ async function cmdUpgrade({ flags }) {
         ? `  ${TAG.info} 不需要构建：${stage.reason}。`
         : `  ${TAG.warn} 先不构建：${stage.reason}`);
     } else if (stage.ok) {
-      console.log(`  ${TAG.ok} 已构建到 state/staged/app.asar（${(stage.ms / 1000).toFixed(1)}s），差异集合按声明核对通过`);
+      // 路径按实际产物打，不写死 —— DSH_UP_T_STAGED_DIR 覆盖之后，写死的那句就是假话。
+      const P0 = resolvePaths();
+      const rel = path.relative(PROJECT_ROOT, P0.stagedFile).split(path.sep).join('/');
+      const shown = rel.startsWith('..') ? P0.stagedFile : rel;
+      console.log(`  ${TAG.ok} 已构建到 ${shown}（${(stage.ms / 1000).toFixed(1)}s），差异集合按声明核对通过`);
       console.log(`  涉及声明：${stage.ids.join(', ')}`);
-      console.log('  构建只写了 state/staged/，没碰安装目录 —— 落盘仍然由你挑时间：');
+      console.log(`  构建只写了 ${path.dirname(shown)}/，没碰安装目录 —— 落盘仍然由你挑时间：`);
       console.log('    1) 完全退出 Harness    node vendor/whale/install.mjs --yes');
       console.log('    2) 回到命令行          node src/cli.mjs baseline write');
       console.log('       （基线必须在落盘之后写：提前写会把「还没装上的状态」固化成基线）');
@@ -693,11 +702,9 @@ async function cmdUpgrade({ flags }) {
   }
   if (r.l0Drift?.length) {
     console.log(`\nL0 声明需要对齐（${r.l0Drift.length}）：${r.l0Drift.join(', ')}`);
-    console.log('  把 patches/*.yml 的 config 块改成与现场一致，或把现场改回声明。');
-    console.log('  两者不一致时，声明就不再是「权威描述」——这正是要靠升级检测发现的漂移。');
+    console.log('  核对 profile 的 bundle 清单、包名、开关和 config，运行 precheck 验证组合。');
   }
-  if (stage && !stage.ok) return 1;
-  return r.ok ? 0 : 1;
+  return ok ? 0 : 1;
 }
 
 // ───────────────────────────── accept ─────────────────────────────
@@ -708,8 +715,12 @@ async function cmdUpgrade({ flags }) {
 
 async function cmdAccept({ flags, opts }) {
   const r = await runAccept({
+    scope: opts.scope ?? 'all',
     hash: !flags.has('--no-hash'),
-    url: opts.url ?? process.env.DSH_WEB_URL,
+    // 这两个要分开传：runAccept 的优先级是 --url > DSH_WEB_URL > 心跳 origin > 默认值，
+    // 揉成一个参数就分不出「地址是你指定的」还是「从环境里捡的」，FAIL 时的修法也就说不准。
+    url: opts.url ?? null,
+    env: process.env.DSH_WEB_URL || null,
   });
   if (flags.has('--json')) {
     process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
@@ -840,6 +851,7 @@ function usage() {
   asar grep <正则>        在安装包内容里检索（只扫文本类条目）
   accept                  重启后验收：L3/L0 声明、宿主路由、渲染层握手一次问完
                           （只读；观感类项标 MANUAL 且不计入退出码）
+  accept --scope desktop  桌面配置、插件、匿名访问限制、双握手及额度请求，不含旧版回放和挂件
   modules                 热启动已启用模块（普通 Node，不 boot Electron；--watch 轮询热加载）
   memory ls               列出项目 / 全局笔记（up-t-memory skill 的两处目录）
   memory show <主题>      打印一条笔记（项目范围优先；--scope project|global 限定）
@@ -848,7 +860,8 @@ function usage() {
 选项
   --json                  机器可读输出
   --watch                 modules：mtime 轮询，改配置/入口只重启对应模块
-  --url <地址>            accept：探针地址（默认 $DSH_WEB_URL 或 http://127.0.0.1:19387）
+  --url <地址>            accept：探针地址。不给就按 $DSH_WEB_URL → 心跳里的 server.origin
+                          → http://127.0.0.1:19387 依次兜底（端口可能由 OS 分配，所以优先信心跳）
   --no-hash               doctor / upgrade：跳过 121MB 安装包的 sha256（更快；upgrade 会退回按大小比较）
   --stage                 upgrade：把需要重打的声明真的构建到 state/staged/app.asar
                           （只写 state/，不碰安装目录，Harness 开着也能跑）

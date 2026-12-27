@@ -30,8 +30,8 @@ function replaceOnce(label, anchor, replacement) {
 // of the desktop shell's IPC names.
 replaceOnce(
   'charm channels',
-  '\twindowsMenu: "dsh-desktop:windows-menu"\n};',
-  '\twindowsMenu: "dsh-desktop:windows-menu",\n\tcharmState: "dsh-desktop:charm-state",\n\tcharmAction: "dsh-desktop:charm-action",\n\tcharmChanged: "dsh-desktop:charm-changed"\n};',
+  '\twindowsMenu: "dsh-desktop:windows-menu"',
+  '\tcharmState: "dsh-desktop:charm-state",\n\tcharmAction: "dsh-desktop:charm-action",\n\tcharmChanged: "dsh-desktop:charm-changed",\n\twindowsMenu: "dsh-desktop:windows-menu"',
 )
 
 // Publish the bridge on the main product frame, beside `dshDesktop`.
@@ -40,7 +40,7 @@ replaceOnce(
   'electron.contextBridge.exposeInMainWorld("dshDesktop", location.protocol === `dsh-app:` && location.hostname === "app" && process.isMainFrame ? createProductApi() : { protocolVersion: 1 });',
   `electron.contextBridge.exposeInMainWorld("dshDesktop", location.protocol === \`dsh-app:\` && location.hostname === "app" && process.isMainFrame ? createProductApi() : { protocolVersion: 1 });
 // The whale charm preference, read and written by the General settings row.
-electron.contextBridge.exposeInMainWorld("dshWhaleCharm", {
+if (location.protocol === "dsh-app:" && location.hostname === "app" && process.isMainFrame) electron.contextBridge.exposeInMainWorld("dshWhaleCharm", {
 	state: () => electron.ipcRenderer.invoke(DESKTOP_IPC.charmState),
 	set: (enabled) => electron.ipcRenderer.invoke(DESKTOP_IPC.charmAction, enabled === true ? "enable" : "disable"),
 	onChange: (listener) => {

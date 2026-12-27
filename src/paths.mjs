@@ -38,6 +38,8 @@ export function resolvePaths() {
   const profileDir = process.env.DSH_PROFILE_DIR || path.join(profilesRoot, profile);
   const installDir = process.env.DSH_UP_T_INSTALL_DIR || DEFAULT_INSTALL_DIR;
   const resourcesDir = path.join(installDir, 'resources');
+  const nodePath = path.join('dependencies', 'node', 'bin', 'node.exe');
+  const packagedNode = path.join(resourcesDir, 'runtime', 'primary-runtime', nodePath);
 
   return {
     projectRoot: PROJECT_ROOT,
@@ -67,16 +69,20 @@ export function resolvePaths() {
 
     // —— 运行时与状态 ——
     runtimesDir: path.join(home, 'dsh-runtimes'),
-    bundledNode: path.join(
-      home, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'node', 'bin', 'node.exe',
-    ),
+    bundledNode: exists(packagedNode) ? packagedNode
+      : path.join(home, 'dsh-runtimes', 'dsh-primary-runtime', nodePath),
     credentials: path.join(home, '.credentials.yaml'),
     stateDir: path.join(PROJECT_ROOT, 'state'),
     snapshotsDir: path.join(PROJECT_ROOT, 'state', 'snapshots'),
     baselineFile: path.join(PROJECT_ROOT, 'state', 'baseline.json'),
     // 按声明构建出来的产物。它**不是**安装包层的一部分：落盘要等人把 Harness 完全退出，
     // 所以「它比在用安装包新」是一种常态（详见 src/staged.mjs）。
-    stagedFile: path.join(PROJECT_ROOT, 'state', 'staged', 'app.asar'),
+    // `DSH_UP_T_STAGED_DIR` 的覆盖必须和 vendor/lib/harness.mjs 的 STAGED_ASAR 认同一个变量，
+    // 否则构建写一处、判定读另一处 —— 那比没有这个覆盖更糟。
+    stagedFile: path.join(
+      process.env.DSH_UP_T_STAGED_DIR || path.join(PROJECT_ROOT, 'state', 'staged'),
+      'app.asar',
+    ),
     // 我们自己写的 L1 插件在 apply() 里落一枚心跳。它是「重启到底有没有把我的插件装进去」
     // 的唯一**文件级**证据 —— 否则只能靠肉眼看界面。
     pluginRuntimeDir: path.join(PROJECT_ROOT, 'plugins', 'dsh-up-t', '.runtime'),

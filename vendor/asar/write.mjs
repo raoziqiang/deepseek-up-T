@@ -14,15 +14,31 @@
 //      那是唯一一条回头路。恢复安装包请用 `install.mjs --rollback`。
 //   4. 路径全部来自 src/paths.mjs，不再由脚本位置推 `..`。
 //
-// 打包算法与归拢前逐行一致（已验证：条目顺序保留、偏移 4 字节对齐、头部不填充）。
+// 保留条目顺序，数据偏移与 Pickle 头分别按 4 字节对齐。
 // 注意 `unpacked: true` 的条目没有 offset，其字节在 `<归档>.unpacked/` 下，
 // 一律原样透传，绝不从数据区拷贝或重写。
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { P, assertHarnessStopped, fail } from '../lib/harness.mjs';
+import { asarPadding, openAsar, readPackedEntry } from '../../src/asar.mjs';
 
 const JSON_START = 16;
+
+// Electron 44 的文件条目带有完整文件和分块摘要，替换内容时同步更新。
+function fileIntegrity(bytes) {
+  const blockSize = 4 * 1024 * 1024;
+  const digest = (data) => crypto.createHash('sha256').update(data).digest('hex');
+  const hash = digest(bytes);
+  const blocks = [];
+  if (bytes.length <= blockSize) blocks.push(hash);
+  else {
+    for (let offset = 0; offset < bytes.length; offset += blockSize) {
+      blocks.push(digest(bytes.subarray(offset, offset + blockSize)));
+    }
+  }
+  return { algorithm: 'SHA256', hash, blockSize, blocks };
+}
 
 const isInside = (child, parent) => {
   const rel = path.relative(path.resolve(parent), path.resolve(child));
@@ -85,19 +101,7 @@ function main() {
   out = path.resolve(out);
 
   // ── 读归档头 ───────────────────────────────────────────────────────────────
-  const fd = fs.openSync(archive, 'r');
-  const head = Buffer.alloc(32);
-  fs.readSync(fd, head, 0, 32, 0);
-  const jsonLength = head.readUInt32LE(12);
-  const jsonBuf = Buffer.alloc(jsonLength);
-  let jsonGot = 0;
-  while (jsonGot < jsonLength) {
-    const r = fs.readSync(fd, jsonBuf, jsonGot, jsonLength - jsonGot, JSON_START + jsonGot);
-    if (r <= 0) throw new Error(`归档头读取中断：${jsonGot}/${jsonLength}`);
-    jsonGot += r;
-  }
-  const header = JSON.parse(jsonBuf.toString('utf8'));
-  const dataOffset = JSON_START + jsonLength;
+  const { fd, header, dataOffset } = openAsar(archive);
 
   const order = [];
   const fileMap = new Map();
@@ -146,7 +150,7 @@ function main() {
     const payload = replacements.get(p);
     if (payload !== undefined) {
       delete meta.unpacked;
-      delete meta.integrity;
+      meta.integrity = fileIntegrity(payload);
       meta.size = payload.length;
       meta.offset = String(cursor);
       chunks.push(payload);
@@ -157,8 +161,7 @@ function main() {
     }
     if (isUnpacked(meta)) continue;
     const size = Number(meta.size);
-    const buf = Buffer.alloc(size);
-    if (size > 0) fs.readSync(fd, buf, 0, size, dataOffset + Number(meta.offset));
+    const buf = readPackedEntry(fd, dataOffset, meta);
     meta.offset = String(cursor);
     chunks.push(buf);
     cursor = align(cursor + size);
@@ -168,14 +171,10 @@ function main() {
   fs.closeSync(fd);
 
   // ── 序列化新头部 ───────────────────────────────────────────────────────────
-  // JSON 文档**不填充**：字段 d 就是它的精确字节长度，数据区紧随其后。
-  //   u32@0  = 4                （pickle 标记）
-  //   u32@4  = 8 + jsonLength
-  //   u32@8  = b - 4
-  //   u32@12 = jsonLength
-  //   json   @16，data @16 + d
+  // 字符串长度只计 JSON 字节，两个 Pickle 长度还要计入对齐所需的零字节。
   const json = Buffer.from(JSON.stringify(header), 'utf8');
-  const b = 8 + json.length;
+  const padding = Buffer.alloc(asarPadding(json.length));
+  const b = 8 + json.length + padding.length;
   const prefix = Buffer.alloc(JSON_START);
   prefix.writeUInt32LE(4, 0);
   prefix.writeUInt32LE(b, 4);
@@ -184,7 +183,7 @@ function main() {
 
   fs.mkdirSync(path.dirname(out), { recursive: true });
   const tmp = `${out}.writing`;
-  fs.writeFileSync(tmp, Buffer.concat([prefix, json, ...chunks]));
+  fs.writeFileSync(tmp, Buffer.concat([prefix, json, padding, ...chunks]));
   try {
     fs.renameSync(tmp, out);
   } catch (error) {

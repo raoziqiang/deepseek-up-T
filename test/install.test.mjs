@@ -36,12 +36,33 @@ const skip = (name, why) => {
 };
 
 const P = resolvePaths();
-const STAGED = path.join(PROJECT_ROOT, 'state', 'staged', 'app.asar');
+
+// 这一套要真的构建、真的演练落盘，所以它必须有一份真暂存包 —— 但**不能是现场那一份**。
+// 现场的 state/staged/ 是落盘流程的输入：跑完测试把一份产物留在那里，`accept` 的
+// 「这次验收的是最新构建」就会拿它当判据，`install.mjs` 也会把它落盘，而两者都不报错。
+// 所以用 DSH_UP_T_STAGED_DIR 把 build.mjs / upgrade --stage / install.mjs 三者一起引到
+// scratch 下（它们都从 vendor/lib/harness.mjs 的 STAGED_ASAR 取路径，认同一个变量），
+// 跑完清掉，并断言现场那一份一动没动。
+const STAGED_DIR = path.join(SCRATCH, 'install-e2e-staged');
+const STAGED = path.join(STAGED_DIR, 'app.asar');
+fs.rmSync(STAGED_DIR, { recursive: true, force: true });
+
+const REAL_STAGED_DIR = path.join(PROJECT_ROOT, 'state', 'staged');
+const snapRealStaged = () => (fs.existsSync(REAL_STAGED_DIR)
+  ? fs.readdirSync(REAL_STAGED_DIR).sort().map((n) => {
+    const st = fs.statSync(path.join(REAL_STAGED_DIR, n));
+    return `${n}:${st.isDirectory() ? 'dir' : st.size}`;
+  })
+  : null);
+const realStagedBefore = snapRealStaged();
+
 const REHEARSAL = path.join(SCRATCH, 'install-e2e-rehearsal.asar');
 const DECL_FILE = path.join(PROJECT_ROOT, 'patches', 'T1-whale-splash.yml');
 
 const run = (args, opts = {}) => spawnSync(process.execPath, args, {
-  cwd: PROJECT_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts,
+  cwd: PROJECT_ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+  ...opts,
+  env: { ...process.env, DSH_UP_T_STAGED_DIR: STAGED_DIR, ...(opts.env ?? {}) },
 });
 
 // ── 现场事实（不是断言，是取证；出了意外时这几行是唯一的上下文）──
@@ -217,15 +238,34 @@ check('三种模式都在（/dry、/rollback、/test）',
 check('真回滚不给自己加 --yes（它是救急时原样要跑的那条命令）',
   /install\.mjs" --rollback\r?\n/.test(cmdText) && !/--rollback --yes/.test(cmdText));
 check('真落盘仍然带 --yes（非 rollback 必须显式确认）', /install\.mjs" --yes\r?\n/.test(cmdText));
-check('真回滚与真落盘共用同一个 Harness 守卫（同一个 tasklist 检查在两条路之前）',
-  (cmdText.match(/IMAGENAME eq DeepSeek Harness\.exe/g) ?? []).length === 1
-  && cmdText.indexOf('IMAGENAME eq DeepSeek Harness') < cmdText.indexOf(':realRollback'));
+// 守卫**只有一道**，在 install.mjs 里（assertHarnessStopped）。批处理里曾经抄了一份
+// `tasklist | find /I ...`，而那一份**会失败放行**：`find` 从 PATH 解析，装了 Git for
+// Windows 的机器会解析到 Git 的 Unix find.exe，它吃不下 /I ⇒ 报错 ⇒ errorlevel 非 0 ⇒
+// `if not errorlevel 1` 为假 ⇒ 整道守卫被跳过。守卫失败时放行比没有守卫更糟（它看着像
+// 有保护，其实没有），所以那份副本删掉了。这条断言钉住「别再抄回来」。
+// 只看**可执行行**：那段 rem 注释里原样引用了被删掉的旧代码（为了说明「别再抄回来」），
+// 所以不能拿整份文本去匹配 —— 否则这条断言会被自己的解释文字绊倒。
+const cmdCode = cmdText.split(/\r?\n/).filter((l) => !/^\s*rem\b/i.test(l)).join('\n');
+check('批处理里不再自己抄一份 tasklist 守卫（那份会被 PATH 上的 Unix find 放行）',
+  !/tasklist/i.test(cmdCode) && !/IMAGENAME eq DeepSeek Harness/.test(cmdCode));
+check('但解释保留在注释里（删掉理由就会有人原样抄回来）',
+  /tasklist/i.test(cmdText) && /fails open|FAILED OPEN/i.test(cmdText));
+check('批处理没有自称「Harness 没在跑」（它已经不做这个判断了，不许替 install.mjs 打包票）',
+  !/Harness is not running/.test(cmdText));
 
 const cmdEnv = {
   ...process.env,
   PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ''}`,
+  // 批处理里调的是 `node vendor\whale\install.mjs`，它同样从 STAGED_ASAR 取暂存包 ——
+  // 不把这个变量传下去，一键脚本就会去读/消费现场那一份。
+  DSH_UP_T_STAGED_DIR: STAGED_DIR,
 };
-const runCmd = (args) => spawnSync('cmd.exe', ['/c', 'install-whale.cmd', ...args], {
+// 必须给**显式路径**：`cmd.exe /c install-whale.cmd` 这种裸文件名依赖「cmd 会在当前目录
+// 找批处理」，而 Windows 的 NoDefaultCurrentDirectoryInExePath=1 正是关掉这条（加固环境、
+// CI、以及本项目的开发沙箱里都可能设着）。裸名字下这里报的是
+// `'install-whale.cmd' is not recognized… operable program or batch file` + 退出码 1 ——
+// 看起来像「脚本坏了」，其实脚本好得很（资源管理器双击是以完整路径启动的，一直能用）。
+const runCmd = (args) => spawnSync('cmd.exe', ['/c', CMD_PATH, ...args], {
   cwd: PROJECT_ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, env: cmdEnv,
 });
 const CMD_REHEARSAL = path.join(SCRATCH, 'rehearsal-app.asar');
@@ -251,16 +291,24 @@ check('一键脚本回滚演练给出去掉 /dry 的真回滚命令',
 // 两条「真路径」只有在 Harness 开着时才能测 —— 那时脚本必须拒绝，一个字节都不该写。
 // 反过来（Harness 没在跑）这条命令会真的落盘，所以不许无条件跑：这里是这套测试里
 // 唯一一处「条件决定要不要执行」的地方，跳过时必须说清为什么。
+// 退出码是 **1**，不是 2：拦下它的是 install.mjs 的 assertHarnessStopped（process.exit(1)）。
+// 批处理原来自己抄了一份守卫、用 exit 2 区分「被守卫拦下」—— 那份会被 PATH 上的 Unix find
+// 放行（见上面那条断言），所以删掉了，只留 Node 里这一道。拦住写入这件事本身没变。
 if (procs.length > 0) {
   const cmdReal = runCmd(['/test']);
-  check('一键脚本真落盘在 Harness 在跑时被拦下（退出码 2）', cmdReal.status === 2, `实际 ${cmdReal.status}`);
+  check('一键脚本真落盘在 Harness 在跑时被拦下（退出码 1，来自 install.mjs 的守卫）',
+    cmdReal.status === 1, `实际 ${cmdReal.status}`);
+  const realOut = `${cmdReal.stdout ?? ''}${cmdReal.stderr ?? ''}`;
   check('拦下的提示让人先去托盘 Quit，并给出不用退出的那条演练命令',
-    /\[STOP\]/.test(cmdReal.stdout ?? '') && /tray icon/.test(cmdReal.stdout ?? '')
-    && /install-whale\.cmd \/dry/.test(cmdReal.stdout ?? ''));
+    /托盘|tray icon/.test(realOut) && /install-whale\.cmd \/dry/.test(realOut), realOut.slice(-200));
+  check('在用安装包在被拦下的这一次里一个字节都没变', (await sha256(P.asar)) === asarHashBefore);
+
   const cmdRealRb = runCmd(['/test', '/rollback']);
-  check('一键脚本真回滚同样被拦下（退出码 2）', cmdRealRb.status === 2, `实际 ${cmdRealRb.status}`);
+  check('一键脚本真回滚同样被拦下（退出码 1）', cmdRealRb.status === 1, `实际 ${cmdRealRb.status}`);
+  const rbOut = `${cmdRealRb.stdout ?? ''}${cmdRealRb.stderr ?? ''}`;
   check('回滚被拦下时提示的是 /rollback /dry（不是落盘那条演练）',
-    /\[STOP\]/.test(cmdRealRb.stdout ?? '') && /install-whale\.cmd \/rollback \/dry/.test(cmdRealRb.stdout ?? ''));
+    /install-whale\.cmd \/rollback \/dry/.test(rbOut), rbOut.slice(-200));
+  check('回滚被拦下时备份也没动', (await sha256(P.asarBackup)) === backupHash);
 } else {
   skip('一键脚本两条真路径的守卫分支', 'Harness 没在跑：这两条会真的写安装包，不能在这里跑');
 }
@@ -277,9 +325,18 @@ fs.rmSync(CMD_REHEARSAL, { force: true });
 fs.rmSync(CMD_RB_REHEARSAL, { force: true });
 fs.rmSync(FAKE_INSTALL, { recursive: true, force: true });
 fs.rmSync(FAKE_NOBACKUP, { recursive: true, force: true });
+fs.rmSync(STAGED_DIR, { recursive: true, force: true });
 check('演练产物已清理（测试不许给真实环境留状态）',
   !fs.existsSync(REHEARSAL) && !fs.existsSync(RB_REHEARSAL) && !fs.existsSync(FAKE_INSTALL)
-  && !fs.existsSync(CMD_REHEARSAL) && !fs.existsSync(CMD_RB_REHEARSAL));
+  && !fs.existsSync(CMD_REHEARSAL) && !fs.existsSync(CMD_RB_REHEARSAL)
+  && !fs.existsSync(STAGED_DIR));
+
+// ★ 这一条是「不留痕」里最要紧的：现场的 state/staged/ 是**落盘流程的输入**。
+// 跑完测试在那里留一份产物，`accept` 会拿它当「这次验收的是最新构建」的判据，
+// `install.mjs` 也会把它落盘 —— 而两者都不报错，正是最难发现的那一类。
+check('现场的 state/staged/ 一动没动（本来没有就仍然没有）',
+  JSON.stringify(realStagedBefore) === JSON.stringify(snapRealStaged()),
+  `前 ${JSON.stringify(realStagedBefore)} / 后 ${JSON.stringify(snapRealStaged())}`);
 
 console.log('');
 if (bad) {

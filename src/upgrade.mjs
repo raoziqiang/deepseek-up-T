@@ -48,7 +48,21 @@ function collectBlock(lines, keyIdx) {
 }
 
 /**
- * 把真实的 `cordis.patch.yml` 解析成 `id → {name, config[]}`。
+ * 一行 `- id: X` 的匹配。**行尾的 YAML 注释必须容忍**。
+ *
+ * 为什么单独拎出来写：旧版是 `/^(\s*)-\s*id:\s*(\S+)\s*$/` —— 要求 id 后面直接到行尾。
+ * 现场 `cordis.patch.yml` 里有一行 `- id: agent-default-model # magpie`，于是**整行不被识别**。
+ * 后果比「少一条」重得多：这一行既然不算顶层条目，上一条目的 block 就会一直延伸、
+ * 把它整段吞进去 —— 于是上一条目解析出来的 `config` 可能是**别人的**，
+ * 而 `inspectL0Decl` 正是拿这个 config 去判 drift 的。两种错都不报错。
+ *
+ * 注释前必须有空白（YAML 的规则）：所以 `- id: foo#bar` 里的 `#` 仍属于 id 本身，
+ * 不会被当成注释切掉。
+ */
+const ENTRY_ID_RE = /^(\s*)-\s*id:\s*(\S+)(?:\s+#.*)?\s*$/;
+
+/**
+ * 把真实的 `cordis.patch.yml` 解析成 `id → {name, disabled, config[]}`。
  *
  * 只认**最外层**的 `- id:` 条目。必须这么做：`config` 里也会出现 `- id:`
  * （例如 `permission` 的三档 preset 就是一组带 `id` 的映射），不做缩进过滤会
@@ -58,20 +72,24 @@ export function livePatchEntries(text) {
   const lines = (text ?? '').split(/\r?\n/);
   const hits = [];
   for (let i = 0; i < lines.length; i += 1) {
-    const m = /^(\s*)-\s*id:\s*(\S+)\s*$/.exec(lines[i]);
+    const m = ENTRY_ID_RE.exec(lines[i]);
     if (m) hits.push({ idx: i, indent: m[1].length, id: m[2] });
   }
-  const tops = hits.filter((h) => h.indent === hits.reduce((n, x) => Math.min(n, x.indent), Infinity));
+  const minIndent = hits.reduce((n, x) => Math.min(n, x.indent), Infinity);
+  const tops = hits.filter((h) => h.indent === minIndent);
   const out = new Map();
   for (let k = 0; k < tops.length; k += 1) {
     const h = tops[k];
     const next = tops[k + 1];
     const block = lines.slice(h.idx + 1, next ? next.idx : lines.length);
-    const nameM = /^\s*name:\s*(.+?)\s*$/m.exec(block.join('\n'));
+    const fields = block.filter((line) => indentOf(line) === h.indent + 2).join('\n');
+    const nameM = /^ +name:[ \t]*(.+)$/m.exec(fields);
+    const disabled = /^ +disabled:[ \t]*(.+)$/m.exec(fields);
     const cfgRel = block.findIndex((l) => /^\s*config:\s*$/.test(l));
     out.set(h.id, {
       id: h.id,
       name: nameM ? unquote(nameM[1]) : null,
+      disabled: disabled ? unquote(disabled[1]) : null,
       config: cfgRel >= 0 ? collectBlock(block, cfgRel) : [],
     });
   }
@@ -86,17 +104,16 @@ export function livePatchEntries(text) {
  * 现场那份 patch **是否还一致** —— 不一致说明有人直接改了现场而没回头改声明，
  * 于是声明就不再是「权威描述」了。
  */
-export function inspectL0Decl(file, raw, live) {
-  const lines = raw.split(/\r?\n/);
-  const idm = /^\s*-\s*id:\s*(\S+)\s*$/m.exec(raw);
-  const cfgIdx = lines.findIndex((l) => /^\s*config:\s*$/.test(l));
-  const declConfig = cfgIdx >= 0 ? collectBlock(lines, cfgIdx) : [];
+export function inspectL0Decl(file, raw, live, bundles = null) {
+  const [decl] = livePatchEntries(raw).values();
+  const declConfig = decl?.config ?? [];
+  const requiredBundle = /^# requires-bundle:[ \t]+(\S+)/m.exec(raw)?.[1];
 
   const base = {
     layer: 'L0',
     file,
     name: path.basename(file),
-    id: idm ? idm[1] : path.basename(file, '.yml'),
+    id: decl?.id ?? path.basename(file, '.yml'),
     expect: null,
     entries: [],
     items: [],
@@ -106,17 +123,29 @@ export function inspectL0Decl(file, raw, live) {
     missingInserts: [],
     staleSources: [],
     declConfig,
+    declName: decl?.name ?? null,
   };
 
-  if (!idm) return { ...base, state: 'error', error: '声明里找不到 `- id: <条目>`' };
+  if (!decl) return { ...base, state: 'error', error: '声明里找不到 `- id: <条目>`' };
 
   const liveEntry = live.get(base.id);
   if (!liveEntry) return { ...base, state: 'absent', liveConfig: null };
-  const same = liveEntry.config.length === declConfig.length
+  const differences = [];
+  if (requiredBundle && bundles && !bundles.includes(requiredBundle)) {
+    differences.push(`profile 缺少 bundle ${requiredBundle}`);
+  }
+  if (decl.name && decl.name !== liveEntry.name) {
+    differences.push(`声明包 ${decl.name}，当前包 ${liveEntry.name ?? '未指定'}`);
+  }
+  if (decl.disabled !== null && decl.disabled !== liveEntry.disabled) {
+    differences.push(`声明 disabled=${decl.disabled}，当前值 ${liveEntry.disabled ?? '未指定'}`);
+  }
+  const same = differences.length === 0 && liveEntry.config.length === declConfig.length
     && liveEntry.config.every((l, i) => l === declConfig[i]);
   return {
     ...base,
     state: same ? 'applied' : 'drift',
+    differences,
     liveConfig: liveEntry.config,
     liveName: liveEntry.name,
   };
@@ -214,6 +243,12 @@ export function inspectDecl(decl, {
         staleSources.push({ path: item.path, source: null, why: '声明里没有 source' });
         continue;
       }
+      if (item.source === 'archive') {
+        if (!stalePathSet.has(item.path)) {
+          staleSources.push({ path: item.path, source: item.source, why: `${refLabel}里找不到对应条目` });
+        }
+        continue;
+      }
       const src = path.resolve(path.dirname(decl.file), item.source);
       const disk = exists(src) ? fs.readFileSync(src) : null;
       const inArchive = stalePathSet.has(item.path) ? readAsarEntry(staleAsarPath, item.path) : null;
@@ -306,6 +341,7 @@ export async function runUpgradeCheck({ hash = true } = {}) {
   }
 
   const patches = [];
+  const live = livePatchEntries(readText(P.cordisPatch));
   for (const file of listPatchDecls(P)) {
     const raw = readText(file) ?? '';
     if (isArchiveDecl(raw)) {
@@ -327,7 +363,7 @@ export async function runUpgradeCheck({ hash = true } = {}) {
         });
       }
     } else {
-      patches.push(inspectL0Decl(file, raw, livePatchEntries(readText(P.cordisPatch))));
+      patches.push(inspectL0Decl(file, raw, live, cur.bundles));
     }
   }
 

@@ -104,6 +104,12 @@ check('①空行与纯空白行不算任何一桶', () => {
   eq({ p: r.problems.length, n: r.notes.length, o: r.other.length }, { p: 0, n: 0, o: 0 }, '空行一律跳过');
 });
 
+check('①宿主跳过同 id 旧包名时预检失败', () => {
+  const result = analyzeStderr('dsh: [p] patch: name mismatch for "agent-team" (expected "new", got "old"), skipping');
+  eq(result.problems.map(p => p.kind), ['patch-mismatch']);
+  eq(judgeRun({ status: 0, stdout: DUMP_A, problems: result.problems }).ok, false);
+});
+
 // ── ② splitDumpEntries ─────────────────────────────────────────────────
 check('②只认列 0 的 `- id:`：嵌套列表里的 id 不算顶层条目', () => {
   const s = splitDumpEntries(DUMP_A);

@@ -146,6 +146,7 @@ export function analyzeStderr(text) {
     if (!line) continue;
     if (/skipping profile bundle/.test(line)) problems.push({ kind: 'bundle-skip', text: line });
     else if (/patch: entry .* not found/.test(line)) problems.push({ kind: 'patch-miss', text: line });
+    else if (/patch: name mismatch for /.test(line)) problems.push({ kind: 'patch-mismatch', text: line });
     else if (/^dsh: error:/.test(line)) problems.push({ kind: 'error', text: line });
     else if (/^dsh: warning:/.test(line)) notes.push(line);
     else other.push(line);

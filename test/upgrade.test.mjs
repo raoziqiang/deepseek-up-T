@@ -39,11 +39,61 @@ const liveLines = readText(P.cordisPatch).split(/\r?\n/);
 const topLevelIds = liveLines.filter((l) => /^- id:/.test(l)).length;
 const nestedIds = liveLines.filter((l) => /^\s+- id:/.test(l)).length;
 check('顶层条目数与「顶格 - id: 行数」一致', live.size === topLevelIds, `解析 ${live.size} / 顶格 ${topLevelIds}`);
+
+// ── 行尾 YAML 注释：曾经让整行不被识别，而且会把下一条目吞进上一条目 ──
+//
+// 现场就有一行 `- id: agent-default-model # magpie`。旧正则要求 id 后面直接到行尾，
+// 于是那一行整个不算顶层条目 —— 丢一条是轻的，重的是上一条目的 block 一直延伸、
+// 把它整段吞下去，于是上一条目解析出来的 config 是**别人的**，而 drift 判定正是拿
+// 这个 config 去比的。两种错都不报错，所以必须有用例钉住。
+{
+  const sample = [
+    '- id: alpha # 带注释',
+    '  name: Alpha',
+    '  config:',
+    '    foo: 1',
+    '- id: beta',
+    '  name: Beta',
+    '  config:',
+    '    bar: 2',
+    '- id: gamma#notacomment',
+    '  name: Gamma',
+  ].join('\n');
+  const got = livePatchEntries(sample);
+  check('带行尾注释的 - id: 仍被认成顶层条目', got.has('alpha'), JSON.stringify([...got.keys()]));
+  check('id 不含注释本身（切在空白+# 处）', got.get('alpha')?.name === 'Alpha', JSON.stringify(got.get('alpha')));
+  check('它没把下一条目吞进来：alpha 的 config 只有自己那一条',
+    JSON.stringify(got.get('alpha')?.config) === JSON.stringify(['foo: 1']),
+    JSON.stringify(got.get('alpha')?.config));
+  check('被吞的那一条自己也在，且 config 是自己的',
+    got.has('beta') && JSON.stringify(got.get('beta')?.config) === JSON.stringify(['bar: 2']),
+    JSON.stringify(got.get('beta')));
+  // YAML 的注释前必须有空白，所以这个 `#` 属于 id 本身，不许被切掉。
+  check('没有空白的 # 不算注释（foo#bar 整个是 id）', got.has('gamma#notacomment'),
+    JSON.stringify([...got.keys()]));
+  check('三条都在', got.size === 3, `${got.size}`);
+}
 check('现场确实有嵌套的 - id:（否则上一条没在测任何东西）', nestedIds > 0, `嵌套 ${nestedIds} 条`);
 const t3 = readText(decls('T3-session-search.yml'));
 const applied = inspectL0Decl('T3-session-search.yml', t3, live);
 check('T3 声明判定为 applied', applied.state === 'applied', applied.state);
 check('T3 是 L0 层', applied.layer === 'L0');
+
+const team = readText(decls('T2-agent-team-members.yml'));
+const legacyTeam = team.replace('@deepseek-ai/dsh-agent-team', '@deepseek-ai/dsh-experimental-agent-team');
+check('包名过期时，即使 config 一致也必须提示漂移',
+  inspectL0Decl('team.yml', team, livePatchEntries(legacyTeam)).state === 'drift');
+check('Agent Teams 使用新版任务配置',
+  inspectL0Decl('team.yml', team, livePatchEntries(team)).state === 'applied'
+  && JSON.stringify(livePatchEntries(team).get('agent-team').config) === '["maxTasks: 256"]');
+const ralph = readText(decls('T2-enable-ralph.yml'));
+const ralphBundle = ['@deepseek-ai/dsh-experimental-ralph-bundle'];
+check('只有 Ralph 开关，缺少对应 bundle，不能判为已应用',
+  inspectL0Decl('ralph.yml', ralph, livePatchEntries(ralph), []).state === 'drift');
+check('Ralph 的禁用状态也要参与对比',
+  inspectL0Decl('ralph.yml', ralph, livePatchEntries('- id: tool-ralph\n  disabled: true'), ralphBundle).state === 'drift');
+check('Ralph 已开启且独立 bundle 已登记',
+  inspectL0Decl('ralph.yml', ralph, livePatchEntries(ralph), ralphBundle).state === 'applied');
 
 const drifted = new Map(live);
 drifted.set('session-query-sqlite', {
@@ -155,8 +205,28 @@ check(
 //   ② `--json` 下它没有把构建自己的 stdout 混进 JSON 文档里 —— 继承 stdio 就会，
 //      而且这种坏法（stdout 里多出一段人话）很难一眼看出来。
 // 另有一条同样重要：构建**绝不能**碰安装目录，用 mtime 当证人。
+// 还有一条是后来补的：构建**不许写真实的 state/staged/**。
+// 这一节必须真的跑一次构建（「跑完了没报错」不算数），而真实的暂存包是落盘流程的输入 ——
+// 跑完测试在现场留下一个「待落盘的产物」，它的 build.json 记的却是模拟升级源
+// （sourceVersion: 44.0.0、一个跑完就被删掉的 sourcePath）。后果不是脏目录那么轻：
+// `accept` 的「这次验收的是最新构建」会拿它当判据，而 `install.mjs` 会老老实实把这个
+// 从**模拟**源构建出来的包落盘。所以用 DSH_UP_T_STAGED_DIR 把产物引到 scratch 里，
+// 并在最后断言真实的那一份一动没动。
 console.log('\n── --stage：半自动重打 ──');
-const stagedFile = path.join(PROJECT_ROOT, 'state', 'staged', 'app.asar');
+const realStagedDir = path.join(PROJECT_ROOT, 'state', 'staged');
+const realStagedFile = path.join(realStagedDir, 'app.asar');
+/** 真实暂存包在这一节之前的样子（不存在就是 null）—— 结尾要原样核对。 */
+const snapStaged = () => (fs.existsSync(realStagedFile)
+  ? { bytes: fs.statSync(realStagedFile).size, mtimeMs: fs.statSync(realStagedFile).mtimeMs }
+  : null);
+/** 目录清单也拍一张：断言「没被塞进别的东西」要跟现场比，不能硬编码一份预期清单。 */
+const listStaged = () => (fs.existsSync(realStagedDir) ? fs.readdirSync(realStagedDir).sort() : null);
+const realStagedBefore = snapStaged();
+const realStagedListBefore = listStaged();
+
+const stagedDir = path.join(SCRATCH, 'stage-out');
+fs.rmSync(stagedDir, { recursive: true, force: true });
+const stagedFile = path.join(stagedDir, 'app.asar');
 const stageBefore = fs.existsSync(stagedFile) ? fs.statSync(stagedFile) : null;
 const asarMtimeBefore = fs.statSync(P.asar).mtimeMs;
 
@@ -169,11 +239,12 @@ fs.writeFileSync(baselineFile, `${JSON.stringify(stageBaseline, null, 2)}\n`);
 let stageJson;
 let stageHuman;
 try {
+  const stageEnv = { ...simEnv, DSH_UP_T_STAGED_DIR: stagedDir };
   stageJson = spawnSync(process.execPath, ['src/cli.mjs', 'upgrade', '--stage', '--json', '--no-hash'], {
-    cwd: PROJECT_ROOT, env: simEnv, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    cwd: PROJECT_ROOT, env: stageEnv, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
   });
   stageHuman = spawnSync(process.execPath, ['src/cli.mjs', 'upgrade', '--stage', '--no-hash'], {
-    cwd: PROJECT_ROOT, env: simEnv, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    cwd: PROJECT_ROOT, env: stageEnv, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
   });
 } finally {
   fs.writeFileSync(baselineFile, original);
@@ -193,11 +264,31 @@ check('--stage 把构建自己的输出也带回来了（不是只报个成功�
 check('--stage 之后暂存包存在且变新了', fs.existsSync(stagedFile) && (!stageBefore || fs.statSync(stagedFile).mtimeMs >= stageBefore.mtimeMs));
 check('--stage 只写 state/，安装目录的 mtime 一动没动', fs.statSync(P.asar).mtimeMs === asarMtimeBefore);
 check('--stage 退出码 0（构建成功时不该拖累退出码）', stageJson.status === 0, `实际 ${stageJson.status}`);
+check('构建结果与 CLI 退出码一致，仍保留安装包变更事实',
+  stageParsed?.ok === true && stageHuman.status === 0 && stageParsed?.changes?.asar?.changed === true);
 
 const stageHumanOut = stageHuman.stdout ?? '';
-check('人类可读输出里说明已构建到暂存包', stageHumanOut.includes('已构建到 state/staged/app.asar'));
+// 路径是按实际产物打的，不是写死的 —— 所以这里核对的是「它说的正是它真的写的那一份」。
+check('人类可读输出里说明已构建到暂存包，且路径是真实产物（不是写死的 state/staged）',
+  stageHumanOut.includes('已构建到 state/cmp/stage-out/app.asar'),
+  stageHumanOut.split('\n').find((l) => l.includes('已构建到')));
 check('人类可读输出里仍把「落盘」留给用户，并给出两条命令', stageHumanOut.includes('完全退出 Harness') && stageHumanOut.includes('baseline write'));
 check('人类可读输出里说明基线必须在落盘之后写', stageHumanOut.includes('基线必须在落盘之后写'));
+
+// ★ 这一节真正的红线：跑测试不许在现场留下一个「待落盘的产物」。
+// 留下来的话，`accept` 会拿它当「这次验收的是最新构建」的判据，而 `install.mjs` 会把这个
+// 从模拟升级源构建出来的包落盘 —— 两者都不报错，正是最难发现的那一类。
+const realStagedAfter = snapStaged();
+const realStagedListAfter = listStaged();
+check('构建没有碰真实的 state/staged/app.asar（本来没有就仍然没有，本来有就一字节没动）',
+  JSON.stringify(realStagedBefore) === JSON.stringify(realStagedAfter),
+  `前 ${JSON.stringify(realStagedBefore)} / 后 ${JSON.stringify(realStagedAfter)}`);
+check('真实暂存目录的清单也没变（没被塞进 tree/ 或 build.json）',
+  JSON.stringify(realStagedListBefore) === JSON.stringify(realStagedListAfter),
+  `前 ${JSON.stringify(realStagedListBefore)} / 后 ${JSON.stringify(realStagedListAfter)}`);
+
+// 产物本身看过了就不留着：183MB，而且它是模拟源构建的，没有任何后续用途。
+fs.rmSync(stagedDir, { recursive: true, force: true });
 
 // ── 落盘后的稳态：安装包已改造、原版备份还在、基线已刷新 ──
 //

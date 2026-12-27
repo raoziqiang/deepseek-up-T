@@ -111,9 +111,19 @@ export const TOOLS = {
   write: path.join(PROJECT_ROOT, 'vendor', 'asar', 'write.mjs'),
 };
 
-/** 暂存包与暂存树：构建产物落在项目里的 state/ 下，不污染安装目录。 */
-export const STAGED_ASAR = path.join(PROJECT_ROOT, 'state', 'staged', 'app.asar');
-export const STAGED_TREE = path.join(PROJECT_ROOT, 'state', 'staged', 'tree');
+/**
+ * 暂存包与暂存树：构建产物落在项目里的 state/ 下，不污染安装目录。
+ *
+ * `DSH_UP_T_STAGED_DIR` 可以把它挪到别处（约定同 `DSH_UP_T_INSTALL_DIR`）。
+ * 这不是给人用的开关，是给**测试**用的：`upgrade --stage` 的回归测试必须真的跑一次构建，
+ * 而构建写的若是真实的 `state/staged/`，跑完测试就会在现场留下一个「待落盘的产物」——
+ * 它的 build.json 记的还是模拟升级源（`sourceVersion: 44.0.0`、一个跑完就被删掉的 sourcePath）。
+ * 后果不是脏目录那么轻：`accept` 的「这次验收的是最新构建」会拿它当判据，
+ * 而 `install.mjs` 会老老实实把这个从**模拟**源构建出来的包落盘。
+ */
+const STAGED_DIR = process.env.DSH_UP_T_STAGED_DIR || path.join(PROJECT_ROOT, 'state', 'staged');
+export const STAGED_ASAR = path.join(STAGED_DIR, 'app.asar');
+export const STAGED_TREE = path.join(STAGED_DIR, 'tree');
 
 /** 从 asar-verify 的问题串里还原出条目路径。 */
 export function pathOfProblem(problem) {
