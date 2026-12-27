@@ -16,10 +16,8 @@
 <script>
   // ?t=0.42 paints one frozen frame; otherwise the launch animation autoplays.
   var params = new URLSearchParams(location.search)
-  try { sessionStorage.clear() } catch (e) {}
-  if (params.has('t')) window.__DSH_WHALE_SPLASH_MANUAL__ = true
 </script>
-<script src="../assets/splash.js"></script>
+<script src="../assets/stars-preview.js"></script>
 </head>
 <body>
   <div class="app">
@@ -36,7 +34,7 @@
       DshWhaleSplash.renderAt(Number(params.get('t'))).then(function (info) {
         document.title = 'ready ' + JSON.stringify(info)
       })
-    }
+    } else if (!params.has('whale-paused')) DshWhaleSplash.replay()
   </script>
 </body>
 </html>

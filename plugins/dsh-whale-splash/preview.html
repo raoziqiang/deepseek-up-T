@@ -105,7 +105,10 @@
     </main>
   </div>
   <div class="capsule">up-T · 44.0.0</div>
-  <script src="assets/splash.js"></script>
+  <script src="assets/stars-preview.js"></script>
+  <script>
+    if (!new URLSearchParams(location.search).has('whale-paused')) DshWhaleSplash.replay()
+  </script>
 </body>
 
 </html>
