@@ -1,285 +1,486 @@
-// deepseek-up-T :: DeepSeek 余额悬浮窗（渲染层）
-//
-// 由 assets/client.js 带起，宿主路由 `/dsh-up-t/balance.js` 按 mtime 重读 —— 改完硬刷新即生效。
-// 数据只来自宿主的 `/dsh-up-t/balance.json`（已算好的结论，**不含密钥**）。
-//
-// 风格与启动动画一致（科幻 × 赛博朋克）：深色玻璃、切角、霓虹描边、扫描线、等宽字。
-// 样式全部关在 Shadow DOM 里：既不污染 Harness 的界面，也不会被它的 CSS 弄坏。
-//
-// 交互：整块可拖（位置记 localStorage，窗口缩放时钳回可见区）；方向键也能挪；
-// 「⟳」或双击刷新；「–」收成小胶囊再点展开；右键隐藏（控制台有恢复办法）。
-// 余额 ≤ 阈值时变琥珀色并呼吸闪烁；接口说余额不足时变红。
-// 绝不能影响主界面：任何异常都吞掉。
-
+// Browser-only controls. Credentials stay in the host process.
 (function () {
   'use strict';
-  try {
-    if (window.__DSH_UP_T_BALANCE__) return;
+  if (window.__DSH_UP_T_BALANCE__) return;
+  const POS_KEY = 'dsh-up-t:balance:pos';
+  const PIN_KEY = 'dsh-up-t:balance:pin';
+  const HIDDEN_KEY = 'dsh-up-t:balance:hidden';
+  const PREF_KEY = 'dsh-up-t:prefs';
+  const get = k => { try { return localStorage.getItem(k); } catch { return null; } };
+  const set = (k, v) => { try { localStorage.setItem(k, v); return true; } catch { return false; } };
+  const read = k => { try { return JSON.parse(get(k)); } catch { return null; } };
+  const css = `
+    :host{all:initial;color-scheme:dark}
+    .w{position:fixed;z-index:2147483010;-webkit-app-region:no-drag;
+      font:13px/1.45 "Segoe UI","Microsoft YaHei UI",sans-serif;color:#edf4ff;
+      --tint:#91ddff;--muted:#a3afc4;--edge:#a3bbec22;
+      font-variant-numeric:tabular-nums;user-select:none;-webkit-user-select:none;}
+    .w *{box-sizing:border-box}
+    .w [hidden]{display:none!important}
+    .w :is(button,input,select):focus-visible{outline:2px solid var(--tint);outline-offset:2px}
+    .w button{cursor:pointer}
+    .pill,.icon,.mode,.row,.preview{appearance:none;border:0;padding:0;color:inherit;font:inherit;background:none}
+    .pill,.panel{background:radial-gradient(ellipse 90% 190px at 8% 0,#20568055,transparent),
+      linear-gradient(135deg,#172134fa,#101520fa 70%);border:1px solid #c9dfff32;
+      box-shadow:0 8px 30px #04081940,inset 0 1px #ffffff0b;backdrop-filter:blur(16px)}
+    .pill{display:flex;align-items:center;gap:7px;min-height:33px;max-width:min(258px,96vw);
+      padding:5px 12px 5px 8px;border-radius:20px;touch-action:none;font-size:12px;font-weight:550}
+    .pill:hover,.icon:hover,.preview:hover{color:white;border-color:#94d9fe80;background-color:#7dbfff20}
+    .pill strong{color:var(--tint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:114px}
+    .mark{display:block;color:#9ee5ff;flex:none;filter:drop-shadow(0 0 5px #4ab9ff60)}
+    .panel{width:min(360px,calc(100vw - 8px));display:flex;flex-direction:column;
+      border-radius:19px;overflow:hidden;animation:dsh-in .2s ease-out}
+    .top,.switcher,.line,.row,.actions,.brand{display:flex;align-items:center}
+    .top{padding:14px 15px 12px 17px;justify-content:space-between;cursor:grab;touch-action:none}
+    .brand{gap:9px;font-size:15px;font-weight:600;letter-spacing:.02em}
+    .actions{gap:5px}
+    .icon{border-radius:8px;display:grid;place-items:center;width:28px;height:28px;color:#c1d0e5}
+    .switcher{margin:0 15px 6px;padding:3px;background:#060b175e;border:1px solid var(--edge);border-radius:11px}
+    .mode{flex:1;border-radius:8px;padding:6px 0;color:#aab9ce;font-weight:500}
+    .mode[aria-pressed=true]{background:#344a64aa;box-shadow:0 1px 5px #0002;color:#cfedff}
+    .scroll{padding:9px 15px 16px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;
+      scrollbar-color:#3a4d67 transparent;min-height:0}
+    .line{justify-content:space-between;gap:6px;font-size:11px;color:var(--muted)}
+    .led{display:inline-block;height:6px;width:6px;background:#78eac0;border-radius:50%;margin-right:6px}
+    [data-state=failed] .led,[data-old=true] .led{background:#ffc371}
+    [data-state=busy] .refresh svg{animation:dsh-spin 1s linear infinite}
+    .row{margin-top:9px;width:100%;border-radius:13px;background:#ccdaff08;border:1px solid var(--edge);
+      text-align:left;align-items:flex-start;gap:10px;padding:12px;cursor:pointer}
+    .row:hover{background:#99caff12}
+    .row.pinned{background:linear-gradient(115deg,#266e9838,#2b33504d);border-color:#74cbff56}
+    .data{flex:1;min-width:0;overflow-wrap:anywhere}
+    .name{font-weight:600;display:flex;align-items:center;gap:7px;color:#d6e6fa}
+    .money{color:#fbfdff;font-size:21px;font-weight:600;letter-spacing:-.02em}
+    .unit{font-size:12px;color:#b4c7dd;font-weight:400;margin-left:5px}
+    .note{color:var(--muted);font-size:11px;line-height:1.6}
+    .warn{color:#ffc487}.pin{color:#72849d}.pinned .pin{color:#9de2ff}
+    [data-alert=low] :is(strong,.money),[data-alert=low] .warn{color:#ffd18b}
+    [data-alert=empty] :is(strong,.money,.warn){color:#ffaaa6}
+    [data-alert=low]{border-color:#f3b75c88!important}
+    [data-alert=empty]{border-color:#ff837b99!important}
+    .bar{background:#0b1225;border-radius:5px;height:4px;overflow:hidden;margin:6px 0}
+    .bar i{display:block;height:100%;background:linear-gradient(90deg,#7194ff,#81e8fc)}
+    .rest{margin-top:13px;color:var(--muted);font-size:12px}.rest summary{cursor:pointer;padding:4px}
+    .other{display:flex;justify-content:space-between;gap:10px;overflow-wrap:anywhere;padding:9px 2px;border-bottom:1px solid var(--edge)}
+    .other span:last-child{text-align:right;max-width:62%}
+    .preview{border-radius:8px;border:1px solid #82bbdc44;padding:5px 10px;color:var(--tint);font-size:12px}
+    .boot{padding-bottom:13px;margin-bottom:13px;border-bottom:1px solid var(--edge);font-size:13px;color:inherit}
+    .boot input{accent-color:#85d7ff;vertical-align:middle;margin:0 7px 1px 0}
+    .drag .top,.drag .pill{cursor:grabbing}
+    @keyframes dsh-spin{to{transform:rotate(360deg)}} @keyframes dsh-in{from{opacity:0;transform:translateY(-4px)}}
+    @media(prefers-reduced-motion:reduce){.w *{animation:none!important}}
+  `;
+  const orbit = '<svg class="mark" aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45"><circle cx="12" cy="12" r="7.7"/><ellipse cx="12" cy="12" rx="12" ry="3.8" transform="rotate(-32 12 12)"/><circle cx="19" cy="6" r="1.6" fill="currentColor"/></svg>';
+  const icon = d => '<svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7"><path d="' + d + '"/></svg>';
+  function add(parent, tag, cls, text) {
+    const node = document.createElement(tag);
+    node.className = cls;
+    if (text != null) node.textContent = text;
+    parent.appendChild(node);
+    return node;
+  }
+  function amount(v) {
+    return Number.isFinite(v.remaining) ? v.remaining.toLocaleString('zh-CN', {
+      minimumFractionDigits: /^(USD|CNY|EUR)$/i.test(v.unit) ? 2 : 0,
+      maximumFractionDigits: Math.abs(v.remaining) < 0.01 ? 6 : 4,
+    }) : '—';
+  }
+  function time(s) {
+    const d = new Date(s);
+    return s && Number.isFinite(+d) ? d.toLocaleTimeString('zh-CN', {hour12:false}) : '—';
+  }
+  function watchQuotas(onData, onState) {
+    var stopped = false, inFlight = null, ticker = null;
+    var lastPoll = 0, lastManual = 0;
+    var controller = null, timeoutId = 0;
 
-    var DATA_URL = '/dsh-up-t/balance.json';
-    var POS_KEY = 'dsh-up-t:balance:pos';
-    var MIN_KEY = 'dsh-up-t:balance:min';
-    var HIDDEN_KEY = 'dsh-up-t:balance:hidden';
-    var POLL_MS = 5 * 60 * 1000;
-    var Z = 2147482990; // 比状态胶囊低一点，两者重叠时胶囊在上
+    function emit(s) {
+      if (!stopped && typeof onState === "function") {
+        try { onState(s); } catch (e) {}
+      }
+    }
+    function clearTicker() {
+      if (ticker) { clearTimeout(ticker); ticker = null; }
+    }
+    function load(manual) {
+      if (stopped) return Promise.resolve(false);
+      if (inFlight) return inFlight;
+      if (manual) {
+        var now = Date.now();
+        if (now - lastManual < 10000) {
+          emit("cooldown");
+          return Promise.resolve(false);
+        }
+        lastManual = now;
+      }
 
-    var store = {
-      get: function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
-      set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 存储被禁也照常工作 */ } },
+      lastPoll = Date.now();
+      clearTicker();
+      emit("busy");
+      controller = new AbortController();
+      timeoutId = setTimeout(function () { controller.abort(); }, 15000);
+
+      inFlight = fetch("/dsh-up-t/quotas.json" + (manual ? "?refresh=1" : ""), {
+        cache: "no-store",
+        redirect: "error",
+        signal: controller.signal
+      })
+        .then(function (r) {
+          if (!r.ok) throw Error("HTTP " + r.status);
+          return r.json();
+        })
+        .then(function (v) {
+          if (!v || !Array.isArray(v.providers)) throw Error("Invalid payload");
+          var snapshot = {
+            providers: v.providers,
+            updatedAt: v.updatedAt ?? null
+          };
+          if (!stopped) {
+            onData(snapshot);
+            emit("ready");
+          }
+          return true;
+        })
+        .catch(function () {
+          if (!stopped) emit("failed");
+          return false;
+        })
+        .then(function (ok) {
+          clearTimeout(timeoutId);
+          controller = null;
+          inFlight = null;
+          startTicker();
+          return ok;
+        });
+
+      return inFlight;
+    }
+    function startTicker() {
+      clearTicker();
+      if (!stopped && !document.hidden && !inFlight)
+        ticker = setTimeout(function () { load(false); }, 60000);
+    }
+    function onFocus() {
+      if (!document.hidden && Date.now() - lastPoll >= 60000) load(false);
+    }
+    function onVisibility() {
+      startTicker();
+      onFocus();
+    }
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    startTicker();
+    if (!document.hidden) load(false);
+
+    return {
+      refresh: function () { return load(true); },
+      stop: function () {
+        stopped = true;
+        clearTicker();
+        clearTimeout(timeoutId);
+        if (controller) controller.abort();
+        document.removeEventListener("visibilitychange", onVisibility);
+        window.removeEventListener("focus", onFocus);
+      }
     };
+  }
+  function mount() {
+    if (window.__DSH_UP_T_BALANCE__) return;
+    const host = document.createElement('div');
+    host.setAttribute('data-dsh-up-t','balance');
+    const shadow = host.attachShadow({mode:'open'});
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      shadow.adoptedStyleSheets = [sheet];
+    } catch { add(shadow,'style','',css); }
+    const w = add(shadow, 'div', 'w');
+    w.innerHTML = `
+      <button class="pill" aria-label="打开额度与外观" aria-expanded="false" title="额度与外观 · 可拖动 · Alt+Shift+B">
+        ${orbit}<span class="label">API 额度</span><strong>···</strong>
+      </button>
+      <section class="panel" aria-label="额度与外观" hidden>
+        <div class="top">
+          <div class="brand">${orbit}额度与外观</div>
+          <div class="actions">
+            <button class="icon refresh" aria-label="刷新额度" title="刷新额度">${icon('M20 11a8 8 0 1 0-2.3 6M20 4v7h-7')}</button>
+            <button class="icon close" aria-label="收起" title="收起">${icon('M5 12h14')}</button>
+          </div>
+        </div>
+        <div class="switcher">
+          <button class="mode quota" aria-pressed="true">API 额度</button>
+          <button class="mode look" aria-pressed="false">外观</button>
+        </div>
+        <div class="scroll credit">
+          <div class="line"><span><i class="led"></i><span class="state" role="status">读取中…</span></span><span>每分钟更新</span></div>
+          <div class="list"></div>
+          <details class="rest" hidden><summary></summary><div></div></details>
+        </div>
+        <div class="scroll theme" hidden>
+          <div class="line boot"><label><input type="checkbox">深空启动动画</label><button class="preview">播放预览</button></div>
+          <div class="settings"></div>
+        </div>
+      </section>`;
+    const q = s => w.querySelector(s);
+    const pill = q('.pill'), panel = q('.panel'), list = q('.list'), rest = q('.rest');
+    const boot = q('.boot input');
+    boot.checked = read(PREF_KEY)?.boot !== false;
+    boot.onchange = () => {
+      if (!set(PREF_KEY, JSON.stringify({...read(PREF_KEY), boot:boot.checked}))) {
+        boot.checked = !boot.checked;
+        q('.preview').textContent = '保存失败';
+      }
+    };
+    q('.preview').onclick = () => window.dispatchEvent(new CustomEvent('dsh-up-t:replay'));
+    (document.body || document.documentElement).appendChild(host);
 
-    var CSS = [
-      ':host{all:initial}',
-      '.w{position:fixed;z-index:' + Z + ';min-width:208px;max-width:260px;box-sizing:border-box;padding:10px 12px 9px;',
-      'font:12px/1.35 "Cascadia Mono",Consolas,"JetBrains Mono",Menlo,monospace;color:#cdefff;',
-      'background:linear-gradient(160deg,rgba(14,9,34,.92),rgba(5,3,14,.9));',
-      'border:1px solid rgba(0,240,255,.45);',
-      'clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px);',
-      'box-shadow:0 0 18px rgba(0,240,255,.18),inset 0 0 22px rgba(122,60,255,.12);',
-      '-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);',
-      'cursor:grab;user-select:none;-webkit-user-select:none;touch-action:none;outline:none;',
-      'transition:border-color .3s,box-shadow .3s}',
-      '.w:focus-visible{border-color:#fff}',
-      '.w.drag{cursor:grabbing;transition:none}',
-      '.w::after{content:"";position:absolute;inset:0;pointer-events:none;',
-      'background:repeating-linear-gradient(0deg,rgba(0,0,0,.18) 0 1px,transparent 1px 3px);mix-blend-mode:multiply}',
-      '.hd{display:flex;align-items:center;gap:6px;font-size:10px;letter-spacing:.14em;color:rgba(0,240,255,.8)}',
-      '.led{width:7px;height:7px;border-radius:50%;background:#00f0ff;box-shadow:0 0 8px #00f0ff;flex:none}',
-      '.tt{flex:1;white-space:nowrap}',
-      '.b{all:unset;cursor:pointer;width:18px;height:18px;line-height:18px;text-align:center;color:#8fdcff;font-size:12px}',
-      '.b:hover,.b:focus-visible{color:#fff;text-shadow:0 0 6px #00f0ff}',
-      '.amt{margin:6px 0 2px;font-size:24px;font-weight:700;letter-spacing:.02em;white-space:nowrap;',
-      'background:linear-gradient(90deg,#00f0ff,#c7b6ff 60%,#ff2bd6);-webkit-background-clip:text;background-clip:text;color:transparent;',
-      'filter:drop-shadow(0 0 6px rgba(0,240,255,.35))}',
-      '.sub{color:rgba(205,239,255,.7);font-size:11px;white-space:nowrap}',
-      '.ft{display:flex;justify-content:space-between;gap:8px;margin-top:6px;font-size:10px;color:rgba(205,239,255,.45)}',
-      '.msg{margin-top:6px;font-size:11px;color:#ffb4c8;max-width:236px;white-space:normal}',
-      /* 状态色 */
-      '.w.low{border-color:rgba(255,176,0,.75);box-shadow:0 0 20px rgba(255,176,0,.28),inset 0 0 22px rgba(255,43,214,.14)}',
-      '.w.low .led{background:#ffb000;box-shadow:0 0 8px #ffb000}',
-      '.w.low .amt{background:linear-gradient(90deg,#ffb000,#ff2bd6);-webkit-background-clip:text;background-clip:text}',
-      '.w.out{border-color:rgba(255,59,92,.85);box-shadow:0 0 22px rgba(255,59,92,.35)}',
-      '.w.out .led{background:#ff3b5c;box-shadow:0 0 8px #ff3b5c}',
-      '.w.out .amt{background:linear-gradient(90deg,#ff3b5c,#ff2bd6);-webkit-background-clip:text;background-clip:text}',
-      '.w.err .led,.w.nokey .led{background:#6b7280;box-shadow:none}',
-      '.w.err .amt,.w.nokey .amt{background:none;color:rgba(205,239,255,.4);filter:none}',
-      '.w.busy .led{animation:blink .5s steps(2) infinite}',
-      '.w.low,.w.out{animation:breathe 2.4s ease-in-out infinite}',
-      '@keyframes blink{50%{opacity:.2}}',
-      '@keyframes breathe{50%{box-shadow:0 0 6px rgba(255,176,0,.12)}}',
-      /* 收起成胶囊 */
-      '.w.min{min-width:0;padding:5px 10px 5px 9px;clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px)}',
-      '.w.min .tt,.w.min .sub,.w.min .ft,.w.min .msg,.w.min .rf{display:none}',
-      '.w.min .hd{gap:7px}',
-      '.w.min .amt{margin:0;font-size:13px}',
-      '@media (prefers-reduced-motion:reduce){.w,.w.low,.w.out,.w.busy .led{animation:none!important;transition:none}}',
-    ].join('');
-
-    function fmt(n) {
-      return typeof n === 'number' && isFinite(n) ? n.toFixed(2) : '—';
-    }
-    function sym(cur) { return cur === 'USD' ? '$' : cur === 'CNY' ? '¥' : (cur ? cur + ' ' : ''); }
-    function hhmm(t) {
-      try { var d = new Date(t); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); } catch (e) { return ''; }
-    }
-
-    function mount() {
-      if (store.get(HIDDEN_KEY) === '1') {
-        window.__DSH_UP_T_BALANCE__ = { hidden: true };
+    let pinned = get(PIN_KEY), last, state = 'busy', cooldown, mounted = false;
+    function updateState(s) {
+      clearTimeout(cooldown);
+      if (s === 'cooldown') {
+        q('.state').textContent = '请间隔 10 秒再刷新';
+        cooldown = setTimeout(() => updateState(state), 2000);
         return;
       }
-      var host = document.createElement('div');
-      host.setAttribute('data-dsh-up-t', 'balance');
-      var shadow = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
-      // 优先走 CSSOM（constructable stylesheet）：主窗口的 CSP 若不放行内联 <style>，
-      // <style> 会被静默丢掉，而 CSSOM 不受 style-src 限制。老内核才退回 <style>。
-      var adopted = false;
-      try {
-        if (shadow !== host && typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
-          var sheet = new CSSStyleSheet();
-          sheet.replaceSync(CSS);
-          shadow.adoptedStyleSheets = [sheet];
-          adopted = true;
-        }
-      } catch (e) { adopted = false; }
-      if (!adopted) {
-        var style = document.createElement('style');
-        style.textContent = CSS;
-        shadow.appendChild(style);
-      }
-
-      var w = document.createElement('div');
-      w.className = 'w busy';
-      w.tabIndex = 0;
-      w.setAttribute('role', 'status');
-      w.setAttribute('aria-label', 'DeepSeek 余额');
-      w.innerHTML =
-        '<div class="hd"><span class="led"></span><span class="tt">DEEPSEEK // CREDIT</span>' +
-        '<button class="b rf" title="刷新" aria-label="刷新余额">⟳</button>' +
-        '<button class="b mn" title="收起" aria-label="收起或展开">–</button></div>' +
-        '<div class="amt">—</div><div class="sub">正在读取…</div>' +
-        '<div class="ft"><span class="at"></span><span class="lw"></span></div>' +
-        '<div class="msg" hidden></div>';
-      shadow.appendChild(w);
-      (document.body || document.documentElement).appendChild(host);
-
-      var q = function (s) { return w.querySelector(s); };
-      var amtEl = q('.amt'), subEl = q('.sub'), atEl = q('.at'), lwEl = q('.lw'), msgEl = q('.msg');
-      var hd = q('.hd');
-
-      // ── 渲染一份结论 ──
-      var last = null;
-      function render(d) {
-        last = d;
-        w.classList.remove('busy', 'low', 'out', 'err', 'nokey');
-        msgEl.hidden = true;
-        msgEl.textContent = '';
-        if (d && d.ok) {
-          amtEl.textContent = sym(d.currency) + fmt(d.total);
-          subEl.textContent = '赠送 ' + fmt(d.granted) + ' · 充值 ' + fmt(d.toppedUp);
-          atEl.textContent = '更新 ' + hhmm(d.at);
-          lwEl.textContent = '阈值 ' + fmt(d.low);
-          if (!d.available) {
-            w.classList.add('out');
-            msgEl.textContent = '余额不足，API 调用会失败';
-            msgEl.hidden = false;
-          } else if (d.isLow) {
-            w.classList.add('low');
-            msgEl.textContent = '余额偏低（≤ ' + fmt(d.low) + '）';
-            msgEl.hidden = false;
-          }
-          w.setAttribute('aria-label', 'DeepSeek 余额 ' + amtEl.textContent);
-        } else {
-          w.classList.add(d && d.code === 'no-key' ? 'nokey' : 'err');
-          amtEl.textContent = d && d.code === 'no-key' ? '未配置' : '离线';
-          subEl.textContent = d && d.code === 'no-key' ? '缺少 DEEPSEEK_API_KEY' : '读不到余额';
-          atEl.textContent = d && d.at ? '尝试 ' + hhmm(d.at) : '';
-          lwEl.textContent = '';
-          msgEl.textContent = (d && d.error) || '宿主没有回应';
-          msgEl.hidden = false;
-          w.setAttribute('aria-label', 'DeepSeek 余额：' + msgEl.textContent);
-        }
-        if (w.classList.contains('min')) w.title = msgEl.textContent || subEl.textContent;
-        place();
-      }
-
-      var loading = false;
-      function refresh(force) {
-        if (loading) return;
-        loading = true;
-        w.classList.add('busy');
-        var url = DATA_URL + (force ? '?refresh=1' : '');
-        fetch(url, { cache: 'no-store' })
-          .then(function (r) { return r.json(); })
-          .then(render)
-          .catch(function () { render({ ok: false, code: 'host', error: '宿主路由不可达（插件未加载或 Harness 需要重启）' }); })
-          .then(function () { loading = false; w.classList.remove('busy'); });
-      }
-
-      // ── 位置：拖动 / 方向键 / 窗口缩放都钳回可见区 ──
-      var pos = null;
-      try { pos = JSON.parse(store.get(POS_KEY) || 'null'); } catch (e) { pos = null; }
-      if (!pos || typeof pos.x !== 'number' || typeof pos.y !== 'number') pos = null;
-      function place() {
-        var vw = window.innerWidth || 0, vh = window.innerHeight || 0;
-        var ww = w.offsetWidth || 220, wh = w.offsetHeight || 96;
-        var x = pos ? pos.x : vw - ww - 24;
-        var y = pos ? pos.y : 72;
-        x = Math.min(Math.max(0, x), Math.max(0, vw - ww));
-        y = Math.min(Math.max(0, y), Math.max(0, vh - wh));
-        w.style.left = x + 'px';
-        w.style.top = y + 'px';
-        return { x: x, y: y };
-      }
-      function save(p) { pos = p; store.set(POS_KEY, JSON.stringify(p)); }
-
-      var drag = null;
-      w.addEventListener('pointerdown', function (ev) {
-        if (ev.button !== 0) return;
-        if (ev.target && ev.target.closest && ev.target.closest('button')) return;
-        var r = place();
-        drag = { sx: ev.clientX, sy: ev.clientY, x: r.x, y: r.y, moved: false };
-        try { w.setPointerCapture(ev.pointerId); } catch (e) { /* 已捕获 */ }
-      });
-      w.addEventListener('pointermove', function (ev) {
-        if (!drag) return;
-        var dx = ev.clientX - drag.sx, dy = ev.clientY - drag.sy;
-        if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
-        drag.moved = true;
-        w.classList.add('drag');
-        pos = { x: drag.x + dx, y: drag.y + dy };
-        place();
-      });
-      function endDrag(ev) {
-        if (!drag) return;
-        var moved = drag.moved;
-        drag = null;
-        w.classList.remove('drag');
-        try { w.releasePointerCapture(ev.pointerId); } catch (e) { /* 已释放 */ }
-        if (moved) save(place());
-        else if (w.classList.contains('min')) setMin(false); // 收起时单击＝展开
-      }
-      w.addEventListener('pointerup', endDrag);
-      w.addEventListener('pointercancel', endDrag);
-      w.addEventListener('keydown', function (ev) {
-        var step = ev.shiftKey ? 24 : 8;
-        var mv = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[ev.key];
-        if (mv) {
-          var r = place();
-          pos = { x: r.x + mv[0], y: r.y + mv[1] };
-          save(place());
-          ev.preventDefault();
-        } else if (ev.key === 'Enter' && ev.target === w) {
-          refresh(true);
-        }
-      });
-      window.addEventListener('resize', place);
-
-      // ── 按钮 / 双击 / 右键 ──
-      q('.rf').addEventListener('click', function (ev) { ev.stopPropagation(); refresh(true); });
-      function setMin(on) {
-        w.classList.toggle('min', on);
-        store.set(MIN_KEY, on ? '1' : '0');
-        q('.mn').textContent = on ? '+' : '–';
-        w.title = on ? (msgEl.textContent || subEl.textContent) : '';
-        // 收起时把金额挪进标题行，成一枚小胶囊
-        if (on) hd.insertBefore(amtEl, q('.rf')); else hd.parentNode.insertBefore(amtEl, subEl);
-        place();
-      }
-      q('.mn').addEventListener('click', function (ev) { ev.stopPropagation(); setMin(!w.classList.contains('min')); });
-      w.addEventListener('dblclick', function (ev) {
-        if (ev.target && ev.target.closest && ev.target.closest('button')) return;
-        refresh(true);
-      });
-      w.addEventListener('contextmenu', function (ev) {
-        ev.preventDefault();
-        store.set(HIDDEN_KEY, '1');
-        host.remove();
-        try { console.info('[dsh-up-t] 余额窗已隐藏。要恢复：localStorage.removeItem("' + HIDDEN_KEY + '") 后刷新'); } catch (e) { /* 忽略 */ }
-      });
-
-      if (store.get(MIN_KEY) === '1') setMin(true);
+      state = w.dataset.state = s;
+      q('.refresh').disabled = s === 'busy';
+      const failed = s === 'failed';
+      const stale = last?.providers.some(p => p.status === 'stale');
+      q('.state').textContent = failed ? (last?.updatedAt ? '更新失败 · 上次读数' : '额度暂时不可用') :
+        s === 'busy' ? '更新中…' : !last?.updatedAt ? '暂无额度读数' :
+        (stale ? '含上次读数 · ' : '更新于 ') + time(last.updatedAt);
+      w.dataset.old = String(!!stale || !last?.updatedAt);
+      if (failed && !last) q('.pill strong').textContent = '—';
+      if (last) pillText();
+    }
+    function selected() {
+      const visible = last.providers.filter(p => p.balances?.length);
+      return visible.find(p => p.id === pinned) || visible.find(p => p.status === 'ok') || visible[0];
+    }
+    function warning(p) {
+      if (p?.available === false) return '余额不足';
+      return p?.isLow ? '余额偏低' : '';
+    }
+    function markBalance(el, p) {
+      el.dataset.alert = p?.available === false ? 'empty' : p?.isLow ? 'low' : '';
+    }
+    function pillText() {
+      const p = selected();
+      const value = p?.balances[0];
+      const old = state === 'failed' || p?.status === 'stale';
+      q('.label').textContent = p?.name || 'API 额度';
+      markBalance(pill, p);
+      q('.pill strong').textContent = value
+        ? [old ? '旧' : '', warning(p), amount(value), value.unit].filter(Boolean).join(' ') : '—';
+      pill.title = '额度与外观 · Alt+Shift+B' + (p ? '\n' + p.name + ' · ' + time(p.updatedAt) : '');
+      pill.setAttribute('aria-label', '打开额度与外观 ' + pill.textContent.trim());
       place();
-      refresh(false);
-      var timer = setInterval(function () { refresh(false); }, POLL_MS);
-      document.addEventListener('visibilitychange', function () {
-        if (document.visibilityState === 'visible') refresh(false);
-      });
-      window.addEventListener('beforeunload', function () { clearInterval(timer); });
-
-      window.__DSH_UP_T_BALANCE__ = {
-        el: w,
-        host: host,
-        refresh: refresh,
-        render: render,
-        setMin: setMin,
-        last: function () { return last; },
-      };
+    }
+    function render(snapshot) {
+      last = snapshot;
+      const selectedId = selected()?.id;
+      const remainder = rest.querySelector('div');
+      const previousId = shadow.activeElement?.dataset.provider;
+      list.replaceChildren();
+      remainder.replaceChildren();
+      const statusText = { error:'查询失败', stale:'上次读数', unsupported:'未提供额度接口', unconfigured:'未配置' };
+      for (const p of last.providers) {
+        if (!p.balances?.length) {
+          const other = add(remainder, 'div', 'other');
+          add(other, 'span', '', p.name);
+          add(other, 'span', p.status === 'error' ? 'warn' : '', p.message || statusText[p.status] || '暂无数据');
+          continue;
+        }
+        const active = p.id === selectedId;
+        const row = add(list,'button','row' + (active ? ' pinned' : ''));
+        markBalance(row, p);
+        row.dataset.provider = p.id;
+        row.setAttribute('aria-pressed',String(active));
+        row.title = active ? '当前悬浮显示' : '点击固定到悬浮按钮';
+        row.onclick = () => {
+          pinned = p.id; set(PIN_KEY, p.id);
+          render(last);
+        };
+        const data = add(row,'div','data');
+        add(data, 'div', 'name', p.name);
+        for (const b of p.balances) {
+          const money = add(data, 'div', 'money', amount(b));
+          add(money,'span','unit', b.unit + (b.label ? ' · ' + b.label : ''));
+          if (Number.isFinite(b.total) && b.total > 0 && Number.isFinite(b.remaining)) {
+            const progress = add(data, 'div', 'bar');
+            add(progress, 'i', '').style.width = Math.min(100, Math.max(0, 100*b.remaining/b.total)) + '%';
+            add(data,'div','note','总额度 ' + amount({...b,remaining:b.total}) + ' ' + b.unit);
+          }
+        }
+        const alert = warning(p);
+        const threshold = p.isLow && p.available !== false && Number.isFinite(p.low)
+          ? '提醒阈值 ' + p.low + ' ' + p.balances[0].unit : '';
+        const detail = [alert, threshold, statusText[p.status], p.message, time(p.updatedAt)].filter(Boolean).join(' · ');
+        add(data,'div','note' + (p.status === 'ok' && !p.message && !alert ? '' : ' warn'), detail);
+        add(row, 'span', 'pin').innerHTML = icon('M15 4l5 5-3 1-4 5v4l-8-8h4l5-4 1-3ZM4 20l5-5');
+        if (previousId === p.id) row.focus({preventScroll:true});
+      }
+      rest.hidden = !remainder.childElementCount;
+      rest.querySelector('summary').textContent = '其他接口（' + remainder.childElementCount + '）';
+      if (!list.childElementCount) {
+        add(list,'p','note',last.providers.length ? '暂无可用的余额读数。' : '未发现已配置的 API。');
+        rest.open = true;
+      } else if (list.childElementCount > 1) add(list,'p','note','点击卡片，将该额度固定到悬浮按钮。');
+      pillText();
     }
 
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);
-    else mount();
-  } catch (e) {
-    try { console.warn('[dsh-up-t] balance panel failed:', e); } catch (_) { /* 忽略 */ }
+    function topInset() {
+      try {
+        const o = navigator.windowControlsOverlay;
+        if (o?.visible) {
+          const r = o.getTitlebarAreaRect();
+          if (Number.isFinite(r.height)) return Math.max(0, (r.y || 0) + r.height);
+        }
+      } catch { /* 普通浏览器没有原生标题栏 */ }
+      return 0;
+    }
+    let pos = read(POS_KEY);
+    if (!Number.isFinite(pos?.x) || !Number.isFinite(pos?.y)) pos = null;
+    const toolbarSelector = '[data-plugin-toolbar]';
+    let toolbar = document.querySelector(toolbarSelector);
+    function place() {
+      const top = topInset(), vw = window.innerWidth, vh = window.innerHeight;
+      panel.style.maxHeight = Math.max(80, vh - top - 12) + 'px';
+      const ww = w.offsetWidth, wh = w.offsetHeight;
+      let x = pos ? pos.x : vw - ww - 20;
+      let y = pos ? pos.y : Math.max(top + 12, 70);
+      // The plugin manager mounts a sticky toolbar after navigation. Leave
+      // its buttons clickable, without overwriting a user's saved position.
+      if (!pos && toolbar?.isConnected && !toolbar.hidden) {
+        const bar = toolbar.getBoundingClientRect();
+        if (bar.width && bar.left < x + ww && bar.right > x && bar.top < y + wh && bar.bottom > y) {
+          const left = bar.left - ww - 12;
+          if (left >= vw / 2) x = left;
+          else y = bar.bottom + 16;
+        }
+      }
+      x = Math.min(Math.max(0, x), Math.max(0, vw - ww - 4));
+      y = Math.min(Math.max(top, y), Math.max(top, vh - wh - 4));
+      w.style.left = x + 'px';
+      w.style.top = y + 'px';
+      return {x,y};
+    }
+    function save(p) { pos = p; set(POS_KEY, JSON.stringify(p)); }
+    function resetPos() { pos = null; set(POS_KEY,''); return place(); }
+    function setMin(min) {
+      panel.hidden = min;
+      pill.hidden = !min;
+      pill.setAttribute('aria-expanded', String(!min));
+      place();
+    }
+    function tab(look) {
+      q('.theme').hidden = !look;
+      q('.credit').hidden = look;
+      q('.look').setAttribute('aria-pressed',String(look));
+      q('.quota').setAttribute('aria-pressed',String(!look));
+      q('.refresh').hidden = look;
+      if (look && !mounted) {
+        try {
+          window.__DSHAppearance.mount(q('.settings'));
+          mounted = true;
+        } catch { q('.settings').textContent = '外观组件未加载，请重启客户端。'; }
+      }
+      place();
+    }
+    q('.quota').onclick = () => tab(false);
+    q('.look').onclick = () => tab(true);
+    q('.close').onclick = () => {setMin(true); pill.focus();};
+    let drag, moved = false;
+    for (const handle of [pill, q('.top')]) {
+      handle.onpointerdown = e => {
+        if (e.button !== 0 || (handle !== pill && e.target.closest('button'))) return;
+        moved = false;
+        drag = {start:place(), x:e.clientX, y:e.clientY};
+        handle.setPointerCapture(e.pointerId);
+      };
+      handle.onpointermove = e => {
+        if (!drag) return;
+        const x=e.clientX-drag.x, y=e.clientY-drag.y;
+        if (!moved && Math.abs(x)+Math.abs(y) < 5) return;
+        moved = true;
+        w.classList.add('drag');
+        pos = {x:drag.start.x+x,y:drag.start.y+y};
+        place();
+      };
+      handle.onpointerup = handle.onlostpointercapture = () => {
+        if (!drag) return;
+        drag = null;
+        w.classList.remove('drag');
+        if (moved) save(place());
+      };
+    }
+    pill.onclick = e => {
+      if (moved && e.detail) return;
+      setMin(false);
+      q('.mode[aria-pressed=true]').focus({preventScroll:true});
+    };
+    pill.onkeydown = e => {
+      if (!['ArrowUp','ArrowRight','ArrowDown','ArrowLeft'].includes(e.key)) return;
+      e.preventDefault();
+      const p = place(), d = e.shiftKey ? 20 : 5;
+      p.x += e.key === 'ArrowLeft' ? -d : e.key === 'ArrowRight' ? d : 0;
+      p.y += e.key === 'ArrowUp' ? -d : e.key === 'ArrowDown' ? d : 0;
+      pos = p; save(place());
+    };
+    pill.oncontextmenu = event => {
+      event.preventDefault();
+      w.hidden = true; set(HIDDEN_KEY,'1');
+    };
+    w.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !panel.hidden) {
+        e.preventDefault(); e.stopPropagation(); setMin(true); pill.focus();
+      }
+    });
+    window.addEventListener('keydown', e => {
+      if (e.altKey && e.shiftKey && e.code === 'KeyB' && !e.repeat) {
+        e.preventDefault();
+        w.hidden = false; set(HIDDEN_KEY,'0');
+        setMin(!panel.hidden);
+        (panel.hidden ? pill : q('.mode[aria-pressed=true]')).focus();
+      }
+    });
+    document.addEventListener('pointerdown', e => {
+      if (!panel.hidden && !e.composedPath().includes(host)) setMin(true);
+    }, true);
+    window.addEventListener('resize',place);
+    if (typeof ResizeObserver === 'function') {
+      const layout = new ResizeObserver(place);
+      layout.observe(w);
+      if (toolbar) layout.observe(toolbar);
+      const root = document.getElementById('root');
+      if (root && typeof MutationObserver === 'function') {
+        const navigation = new MutationObserver(changes => {
+          if (toolbar?.isConnected) return;
+          if (!toolbar && !changes.some(change => Array.from(change.addedNodes).some(node =>
+            node.nodeType === 1 && (node.matches(toolbarSelector) || node.querySelector(toolbarSelector))))) return;
+          if (toolbar) layout.unobserve(toolbar);
+          toolbar = document.querySelector(toolbarSelector);
+          if (toolbar) layout.observe(toolbar);
+          place();
+        });
+        navigation.observe(root, { childList: true, subtree: true });
+      }
+    }
+    const placed = place();
+    if (pos && (placed.x !== pos.x || placed.y !== pos.y)) save(placed);
+    if (get(HIDDEN_KEY) === '1') w.hidden = true;
+    const watcher = watchQuotas(render, updateState);
+    q('.refresh').onclick = watcher.refresh;
+    pill.ondblclick = watcher.refresh;
+    window.addEventListener('beforeunload', watcher.stop, {once:true});
+    window.__DSH_UP_T_BALANCE__ = {
+      el:w, host, refresh:watcher.refresh, setMin, resetPos: resetPos, topInset, last:() => last,
+    };
   }
+  function init() {
+    try { mount(); } catch (e) { console.warn('[dsh-up-t] panel unavailable',e); }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded',init,{once:true});
+  else init();
 }());

@@ -17,7 +17,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runAccept, printAccept } from '../src/accept.mjs';
+import { runAccept, printAccept, resolveProbeUrl } from '../src/accept.mjs';
+import { resolvePaths } from '../src/paths.mjs';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -95,34 +96,74 @@ console.log('── 新版宿主 + 两条通道都握手 ──');
     [...new Set(host.seen.map((s) => s.url))].every((u) => u.startsWith('/dsh-up-t/')),
     JSON.stringify([...new Set(host.seen.map((s) => s.url))]));
   check('观感类项存在，且标成 manual', r.items.filter((i) => i.status === 'manual').length >= 4);
-  check('观感类项里有挂件开关那一行（命令验不了，但清单不能漏）', Boolean(find(r, 'manual-charm')), find(r, 'manual-charm')?.detail);
+  check('不再要求开启桌面挂件，仍人工检查启动动画', !find(r, 'manual-charm') && statusOf(r, 'manual-splash') === 'manual');
   check('manual 不计入失败：summary.fail 里没有它们', r.summary.fail === r.items.filter((i) => i.status === 'fail').length);
 }
 
-// ── 1b. 挂件开关那一行：查的是**磁盘上那份客户端 bundle**，不是任何路由 ──
-// （`/dsh-up-t/client.js` 送的是左下角胶囊，设置的整页走 ModuleLoader，别把两者搞混。）
-console.log('── 挂件开关那一行（磁盘上的客户端 bundle）──');
+// 桌面模式不能拿匿名的 401 当作已登录运行证据。
+{
+  const host = await fakeHost({
+    '/dsh-up-t/status.json': (_req, res) => json(res, {}, 401),
+  });
+  try {
+    const now = new Date().toISOString();
+    const beat = {
+      plugin: 'dsh-up-t', pid: process.pid, stage: 'ready', at: now, loadedAt: now,
+      installDir: resolvePaths().installDir, electron: '44.11.5', server: { origin: host.url },
+      routes: ['status.json', 'action', 'seen', 'client.js', 'quotas.json', 'wallpaper'].map(x => '/dsh-up-t/' + x),
+      desktopAdapter: '0.3.0-rc.5', compactionActive: true,
+      client: { sources: { bundle: now, capsule: now } },
+      quotaCheck: { at: now, ok: true, providers: 3, errors: 0 },
+    };
+    const verify = overrides => run({ hash: false, scope: 'desktop', env: null, beat: { ...beat, ...overrides } });
+    const ok = await verify({});
+    for (const id of ['host-up', 'host-new', 'renderer', 'desktop-adapter', 'desktop-quotas']) {
+      check('已认证桌面会话 ' + id, statusOf(ok, id) === 'pass', find(ok, id)?.detail);
+    }
+    check('桌面范围不要求旧挂件补丁', !declOf(ok, 'T1-whale-splash.yml'));
+    const noImport = await verify({ routes: beat.routes.filter(route => !route.endsWith('/wallpaper')) });
+    check('旧宿主缺少图片导入接口时提示重启', statusOf(noImport, 'host-new') === 'fail'
+      && find(noImport, 'host-new').detail.includes('wallpaper'));
+    const partial = await verify({ client: { sources: { bundle: now } }, quotaCheck: null, compactionActive: false });
+    for (const id of ['renderer', 'desktop-adapter', 'desktop-quotas']) {
+      check('仅有匿名 401 不能证明 ' + id, statusOf(partial, id) === 'fail');
+    }
+    const prior = '2024-01-01T00:00:00.000Z';
+    const stale = await verify({ pid: -1, client: { sources: { bundle: prior, capsule: prior } },
+      quotaCheck: { ...beat.quotaCheck, at: prior } });
+    check('失效进程与上次启动的记录不算通过', ['host-up', 'renderer', 'desktop-quotas']
+      .every(id => statusOf(stale, id) === 'fail'));
+    check('桌面检查不会触发计费或操作请求', host.seen.every(s => s.method === 'GET' && s.url === '/dsh-up-t/status.json'));
+  } finally { await host.close(); }
+}
+
+// 检查的是 ModuleLoader 读取的磁盘文件，而非 /dsh-up-t/client.js。
+console.log('── 客户端握手与设置条目 ──');
 {
   const repoClient = path.join(PROJECT_ROOT, 'plugins', 'dsh-up-t', 'lib', 'client.js');
-  const live = await run({ hash: false, url: 'http://127.0.0.1:1', timeoutMs: 800 });
-  check('本仓库那份 client.js 被判为含挂件开关注册', statusOf(live, 'charm-row') === 'pass', find(live, 'charm-row')?.detail);
-  check('detail 里点名是哪个文件', /lib[\\/]client\.js/.test(find(live, 'charm-row')?.detail ?? ''), find(live, 'charm-row')?.detail);
-
+  const probe = (clientBundle) => run({ hash: false, url: 'http://127.0.0.1:1', timeoutMs: 800, clientBundle });
+  const source = fs.readFileSync(repoClient, 'utf8');
+  const item = find(await probe(repoClient), 'client-bundle');
+  check('新版保留握手，设置页和挂件开关均已移除', item?.status === 'pass', item?.detail);
+  check('验收指出实际读取的文件', item?.detail.includes(repoClient));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-up-t-accept-'));
-  const oldFile = path.join(tmp, 'client.js');
-  fs.writeFileSync(oldFile, 'var inject = ["slots"];\n', 'utf8');
-  const stale = await run({ hash: false, url: 'http://127.0.0.1:1', timeoutMs: 800, clientBundle: oldFile });
-  const s = find(stale, 'charm-row');
-  check('旧 bundle → FAIL（不是 skip）', s?.status === 'fail', s?.detail);
-  check('措辞点明缺的是哪两个标记', /settings\.general\.item/.test(s?.detail ?? '') && /whale-charm/.test(s?.detail ?? ''), s?.detail);
-  check('修法指向硬刷新', /硬刷新/.test(s?.fix ?? ''), s?.fix);
-
-  const gone = await run({ hash: false, url: 'http://127.0.0.1:1', timeoutMs: 800, clientBundle: path.join(tmp, 'nope.js') });
-  check('读不到 bundle → SKIP（不折成失败）', statusOf(gone, 'charm-row') === 'skip', find(gone, 'charm-row')?.detail);
-  check('SKIP 也说清了「试过哪些路径」', /试过/.test(find(gone, 'charm-row')?.detail ?? ''));
-  fs.rmSync(tmp, { recursive: true, force: true });
-  check('临时目录已清理', !fs.existsSync(tmp));
-  check('真仓库那份文件仍是新版（测试没有改动它）', /whale-charm/.test(fs.readFileSync(repoClient, 'utf8')));
+  const file = path.join(tmp, 'client.js');
+  try {
+    const gone = find(await probe(file), 'client-bundle');
+    check('读不到 bundle 时跳过并指出尝试路径', gone?.status === 'skip' && gone?.detail.includes(file));
+    fs.writeFileSync(file, source + '\nctx.slots.inject("settings.section"); ctx.slots.inject("settings.general.item");', 'utf8');
+    const stale = find(await probe(file), 'client-bundle');
+    check('旧版设置项仍在时失败，提示更新并硬刷新', stale?.status === 'fail'
+      && stale.detail.includes('settings.section') && stale.detail.includes('settings.general.item')
+      && stale.fix.includes('硬刷新'), stale?.detail);
+    fs.writeFileSync(file, '', 'utf8');
+    const empty = find(await probe(file), 'client-bundle');
+    check('空白脚本不能通过客户端验收', empty?.status === 'fail' && empty.detail.includes('/dsh-up-t/seen'));
+  } finally {
+    fs.rmSync(file, { force: true });
+    fs.rmdirSync(tmp);
+  }
+  check('测试未改动仓库里的客户端脚本', fs.readFileSync(repoClient, 'utf8') === source);
 }
 
 // ── 2. 旧宿主（/action 404）+ 一次都没握手：必须说准是哪一种坏 ──
@@ -147,7 +188,7 @@ console.log('── 旧版宿主（路由是后来才加的）+ 渲染层从没�
 }
 
 // ── 3. 只到了一半的通道：必须说清缺的是哪一个（两条通道的排查方向不同）──
-console.log('── 只有 capsule 握手（设置页没挂上）──');
+console.log('── 只有 capsule 握手（客户端插件没挂上）──');
 {
   const host = await fakeHost({
     '/dsh-up-t/status.json': (_q, res) => json(res, { ok: true, plugin: { name: 'dsh-up-t' }, time: 't', install: null }),
@@ -158,7 +199,7 @@ console.log('── 只有 capsule 握手（设置页没挂上）──');
   await host.close();
   const d = find(r, 'renderer');
   check('只有一条通道 → FAIL', d?.status === 'fail');
-  check('措辞点出缺的是 bundle（设置页）', /bundle/.test(d?.detail ?? '') && /设置页/.test(d?.detail ?? ''), d?.detail);
+  check('措辞点出缺的是 bundle（客户端插件）', /bundle/.test(d?.detail ?? '') && /客户端插件/.test(d?.detail ?? ''), d?.detail);
   check('修法指向 ModuleLoader / 渲染层控制台', /ModuleLoader/.test(d?.fix ?? ''), d?.fix);
 }
 
@@ -202,7 +243,7 @@ console.log('── 报告措辞 ──');
 console.log('── 真现场的 L0 声明 ──');
 {
   const r = await run({ hash: false, url: 'http://127.0.0.1:1', timeoutMs: 1000 });
-  for (const f of ['T2-product-analytics-off.yml', 'T2-enable-ralph.yml', 'T3-session-search.yml', 'T3-session-title.yml']) {
+  for (const f of ['T2-agent-team-members.yml', 'T2-product-analytics-off.yml', 'T2-enable-ralph.yml', 'T3-session-search.yml', 'T3-session-title.yml']) {
     const it = declOf(r, f);
     check(`${f} 被找到且没有报「找不到声明文件」`, Boolean(it) && !/找不到声明文件/.test(it.detail ?? ''), it?.detail);
     check(`${f} 判为 pass（声明与现场一致）`, it?.status === 'pass', it?.status);
@@ -256,6 +297,84 @@ console.log('── 待落盘的暂存包（验收的是不是最新构建）─
   const r0 = find(real, 'staged-fresh');
   check('真机上这一项存在（不论今天有没有构建过）', Boolean(r0), r0?.status);
   check('真机上它给出的是五态之一，绝不臆造', ['pass', 'skip', 'fail'].includes(r0?.status), `${r0?.status} · ${r0?.detail}`);
+}
+
+// ── 探针地址从哪来：写死的默认端口是**猜**，心跳里的 origin 才是宿主自己报的 ──
+//
+// 为什么要钉死这一节：`webServer` 的 port 允许配成 0 ⇒ 由 OS 分配，端口每次启动都可能不同。
+// 2026-11-03 真机上验收因此报了一次 FAIL（默认 19387，实际在 54639 听），而「连不上」与
+// 「插件没加载」在输出里长得一模一样 —— 排查方向整个错。所以优先级和**地址的出处**都得是断言。
+console.log('── 探针地址的来源与优先级 ──');
+{
+  const beatWith = (origin) => ({ stage: 'ready', pid: 1, routes: [], server: { origin } });
+
+  check('不给任何地址、也没有心跳 → 回落到写死的默认值',
+    resolveProbeUrl({}).url === 'http://127.0.0.1:19387' && resolveProbeUrl({}).source === '默认值');
+
+  const fromBeat = resolveProbeUrl({ beat: beatWith('http://127.0.0.1:54639') });
+  check('心跳里有 server.origin → 用它，并标明出处',
+    fromBeat.url === 'http://127.0.0.1:54639' && fromBeat.source === '心跳 server.origin', JSON.stringify(fromBeat));
+
+  check('--url 赢过心跳（显式的永远赢）',
+    resolveProbeUrl({ url: 'http://127.0.0.1:9', beat: beatWith('http://127.0.0.1:54639') }).url === 'http://127.0.0.1:9');
+  check('DSH_WEB_URL 赢过心跳',
+    resolveProbeUrl({ env: 'http://127.0.0.1:8', beat: beatWith('http://127.0.0.1:54639') }).source === 'DSH_WEB_URL');
+  check('--url 赢过 DSH_WEB_URL',
+    resolveProbeUrl({ url: 'http://127.0.0.1:9', env: 'http://127.0.0.1:8' }).url === 'http://127.0.0.1:9');
+
+  // 心跳是磁盘上的 JSON：任何东西都可能写进去，不能拿它当 URL 直接去连。
+  for (const junk of [null, undefined, 42, {}, '', 'not-a-url', 'file:///etc/passwd', 'javascript:alert(1)']) {
+    const got = resolveProbeUrl({ beat: beatWith(junk) });
+    check(`心跳里的 origin 是垃圾（${JSON.stringify(junk)}）→ 不信它，回落默认值`,
+      got.url === 'http://127.0.0.1:19387' && got.source === '默认值', got.url);
+  }
+  check('心跳整枚缺 server 字段（旧版宿主写的）→ 回落默认值，不炸',
+    resolveProbeUrl({ beat: { stage: 'ready', pid: 1 } }).source === '默认值');
+  check('origin 末尾多余的斜杠会被削掉（否则拼出 //dsh-up-t/…）',
+    resolveProbeUrl({ beat: beatWith('http://127.0.0.1:54639/') }).url === 'http://127.0.0.1:54639');
+}
+
+// ── 这条链路真的接上了没有：喂一个心跳，看 accept 是不是真去探那个地址 ──
+console.log('── accept 真的会按心跳里的 origin 去探 ──');
+{
+  const host = await fakeHost({
+    '/dsh-up-t/status.json': (_q, res) => json(res, { ok: true, plugin: { name: 'dsh-up-t', version: '0.1.0' } }),
+    '/dsh-up-t/action': (_q, res) => json(res, { ok: true, actions: ['doctor'] }),
+    '/dsh-up-t/seen': (_q, res) => json(res, { ok: true, seen: { count: 2, sources: { capsule: 't1', bundle: 't2' } } }),
+  });
+  // 不传 url / env，只给心跳 —— 这正是真机上「什么都不加就跑 accept」的那条路径。
+  const r = await run({ hash: false, beat: { stage: 'ready', pid: 1, routes: [], server: { origin: host.url } } });
+  await host.close();
+
+  check('没给 --url，却探到了心跳报的那个地址', r.url === host.url, `${r.url} vs ${host.url}`);
+  check('结论里带上地址的出处（--json 的消费方也要看得见）', r.urlSource === '心跳 server.origin', r.urlSource);
+  check('宿主在线 → pass（端口是心跳给的，不是猜的）', statusOf(r, 'host-up') === 'pass', find(r, 'host-up')?.detail);
+  check('打的仍然只是插件自己的只读路由',
+    host.seen.every((s) => s.method === 'GET' && s.url.startsWith('/dsh-up-t/')),
+    JSON.stringify(host.seen));
+  check('输出头部把出处写出来', /来自心跳 server\.origin/.test(printAccept(r)));
+}
+
+// ── 连不上时，「地址是猜的」与「地址是宿主自己报的」必须给不同的修法 ──
+console.log('── 连不上时的修法按地址来源分叉 ──');
+{
+  const guessed = await run({ hash: false, beat: null, timeoutMs: 600 });
+  const g = find(guessed, 'host-up');
+  // 注意：这台机器上 Harness 可能真的在 19387 听着，那这一项就是 pass —— 那也不算测试失败，
+  // 它要钉的是「fail 时话说得对」，所以只在 fail 时断言措辞。
+  if (g?.status === 'fail') {
+    check('没有心跳 → detail 说明地址来自默认值', /来自默认值/.test(g.detail ?? ''), g.detail);
+    check('没有心跳 → 修法提到「重启让新版插件写上 origin」', /origin/.test(g.fix ?? ''), g.fix);
+  } else {
+    check('没有心跳时这一项仍然存在（本机恰好在默认端口上听着）', Boolean(g), g?.status);
+  }
+
+  const stale = await run({ hash: false, timeoutMs: 600,
+    beat: { stage: 'ready', pid: 999999, routes: [], server: { origin: 'http://127.0.0.1:1' } } });
+  const s = find(stale, 'host-up');
+  check('心跳给的地址连不上 → fail', s?.status === 'fail', s?.status);
+  check('并指出八成是心跳过期（而不是叫人去改端口）',
+    /心跳过期/.test(s?.fix ?? '') && /pid/.test(s?.fix ?? ''), s?.fix);
 }
 
 console.log('');

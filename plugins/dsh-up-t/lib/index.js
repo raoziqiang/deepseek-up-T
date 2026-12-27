@@ -31,6 +31,9 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createBalanceService } from './balance.js';
+import { createQuotaService } from './quotas.js';
+import { installDesktopRoutes } from './conversation-routes.js';
+import { downloadWallpaper, WallpaperError } from './wallpaper.js';
 
 // Electron 把 app.asar 当虚拟目录：node:fs.statSync(app.asar).size 在宿主中可能是 0。
 // 状态页需要磁盘上归档文件的真实大小；普通 Node 测试环境没有 original-fs，就用原生 fs。
@@ -68,8 +71,10 @@ const ACTION_PATH = '/dsh-up-t/action';
 const SEEN_PATH = '/dsh-up-t/seen';
 /** DeepSeek 官方余额的结论（不含密钥）。见 lib/balance.js；悬浮窗脚本随 client.js 一起送出。 */
 const BALANCE_PATH = '/dsh-up-t/balance.json';
+const QUOTAS_PATH = '/dsh-up-t/quotas.json';
+const WALLPAPER_PATH = '/dsh-up-t/wallpaper';
 /** 宿主注册的那几条路由。心跳的 `ready` 与握手都引用它，避免两处各写一份。 */
-const ROUTE_PATHS = [CLIENT_PATH, STATUS_PATH, ACTION_PATH, SEEN_PATH, BALANCE_PATH];
+const ROUTE_PATHS = [CLIENT_PATH, STATUS_PATH, ACTION_PATH, SEEN_PATH, BALANCE_PATH, QUOTAS_PATH, WALLPAPER_PATH];
 /**
  * 自定义请求头。跨源 `<form>`/`fetch` 不经过预检就带不上自定义头，而我们从不下发
  * CORS 允许头 —— 所以这一个字段就把「别的网页悄悄让本机跑命令」挡在外面。
@@ -77,6 +82,7 @@ const ROUTE_PATHS = [CLIENT_PATH, STATUS_PATH, ACTION_PATH, SEEN_PATH, BALANCE_P
 const ACTION_HEADER = 'x-dsh-up-t';
 
 const CLIENT_FILE = path.join(PACKAGE_ROOT, 'assets', 'client.js');
+const APPEARANCE_CLIENT_FILE = path.join(PACKAGE_ROOT, 'assets', 'appearance.js');
 const BALANCE_CLIENT_FILE = path.join(PACKAGE_ROOT, 'assets', 'balance.js');
 
 /**
@@ -106,6 +112,31 @@ let moduleLogTail = [];
 let moduleHostHandle = null;
 /** 递增以作废还在飞的 boot Promise，避免卸载后又被迟到的 then 重新拉起宿主。 */
 let moduleBootGen = 0;
+/**
+ * 宿主这次到底在哪听（写进 ready 心跳的 `server`）。
+ *
+ * 为什么必须记：`webServer` 的 `port` 允许配成 0 ⇒ 由 OS 分配，所以端口**每次启动都可能不同**。
+ * 不记下来，任何从外面探这些路由的人（`dsht accept`）就只能猜一个写死的默认端口，
+ * 猜错时报的是「连不上」—— 和「插件没加载」长得一模一样。2026-11-03 真机上踩过：
+ * 默认 19387、实际在 54639 听，同一次验收换个 `--url` 就从 FAIL 变 OK。
+ * 完整记录见本包 README 的「`server`：宿主这次到底在哪听」。
+ */
+let serverFacts = null;
+
+/**
+ * 从 `webServer` 服务读出监听事实。**逐项防御**：`getOrigin()` 在端口绑定之前、
+ * 或监听没有 URL 形式（非回环且带 zone 的 IPv6）时**会抛**，而心跳绝不该因此写不出来。
+ */
+function readServerFacts(ws) {
+  const pick = (fn) => { try { const v = fn(); return v === undefined ? null : v; } catch { return null; } };
+  return {
+    host: pick(() => ws?.host),
+    port: pick(() => ws?.port),
+    protocol: pick(() => ws?.protocol),
+    // 这一条才是 accept 真正要用的：协议 + host + 实际监听端口。拿不到就是 null，不编。
+    origin: pick(() => ws?.getOrigin?.()),
+  };
+}
 
 /**
  * 本次生命周期走过的那几步。
@@ -164,6 +195,9 @@ export { findInstall };
 // 同上：暂存包那三态（pending / same-size / behind / differs / unavailable）是给人看结论的地方，
 // 措辞错了比不显示更糟，所以判定表也导出给测试直接钉。
 export { stagedFacts, stagedVerdict };
+// 同上：「getOrigin() 会抛」这条是从宿主 README 读来的契约，不是猜的 —— 必须有测试钉住
+// 「抛了也要写出心跳，且该字段为 null」，否则哪天它真抛了，心跳会整枚丢掉。
+export { readServerFacts };
 
 /**
  * 渲染层的握手记录。
@@ -173,6 +207,8 @@ export { stagedFacts, stagedVerdict };
  * 「胶囊在、设置页不在」和「设置页在、胶囊不在」是两种不同的故障，只有分开记才分得清。
  */
 let clientSeen = null;
+let desktopAdapter = null;
+let quotaCheck = null;
 
 export function noteClientSeen(via) {
   const now = new Date().toISOString();
@@ -188,11 +224,17 @@ export function noteClientSeen(via) {
   return clientSeen;
 }
 
-/** ready 心跳共用字段：路由 + 握手 + 模块状态。后写的 extra 覆盖同名键。 */
+/** ready 心跳共用字段：路由 + 监听事实 + 握手 + 模块状态。后写的 extra 覆盖同名键。 */
 function readyExtra(extra = {}) {
   return {
     routes: ROUTE_PATHS,
+    // `noteClientSeen()` 也会写 ready 心跳，那条路径上没有 ctx —— 所以监听事实走模块级变量，
+    // 由 inject 块填一次，之后每枚 ready 心跳都带得上。
+    server: serverFacts,
     client: clientSeen,
+    desktopAdapter,
+    compactionActive: globalThis.__BILI_DSH_COMPACTION_VERDICT__ === 'active',
+    quotaCheck,
     modules: lastModulesStatus,
     modulesLog: moduleLogTail,
     ...extra,
@@ -287,18 +329,11 @@ function makeMtimeReader(file) {
 }
 
 const readClientJs = makeMtimeReader(CLIENT_FILE);
+const readAppearanceJs = makeMtimeReader(APPEARANCE_CLIENT_FILE);
 const readBalanceJs = makeMtimeReader(BALANCE_CLIENT_FILE);
-/**
- * 客户端路由送出的脚本 = 胶囊 + 余额悬浮窗，拼在同一个响应里。
- * 为什么不让胶囊再建一个 <script> 去加载悬浮窗：那会给胶囊多出一个 DOM 节点（胶囊的 DOM 足迹
- * 被 test/capsule.test.mjs 逐个钉死），也多一次请求、多一条会 404 的路。两段都是自带 try/catch 的
- * IIFE，一段坏了不影响另一段；悬浮窗文件读不到时只送胶囊。两个文件都按 mtime 重读，硬刷新即生效。
- */
+// 三个独立脚本共用一个路由，分别按 mtime 缓存，缺失任一脚本仍可送出其余脚本。
 function readClientBundle() {
-  const capsule = readClientJs();
-  if (capsule === null) return null;
-  const panel = readBalanceJs();
-  return panel === null ? capsule : `${capsule}\n;\n${panel}`;
+  return [readClientJs(), readAppearanceJs(), readBalanceJs()].filter(Boolean).join('\n;\n') || null;
 }
 /** 余额服务：整个宿主进程共用一份缓存。 */
 const balanceService = createBalanceService();
@@ -858,6 +893,34 @@ function sendJs(res, text) {
   res.end(body);
 }
 
+async function importWallpaper(req, res, peer) {
+  if (peer?.principal?.kind !== 'owner' || req.headers?.[ACTION_HEADER] !== '1') {
+    req.resume();
+    return sendJson(res, { error: '仅桌面所有者可以导入图片。' }, 403);
+  }
+  if (req.method !== 'POST') return sendJson(res, { error: '请从外观面板导入图片。' }, 405);
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  res.once?.('close', stop);
+  try {
+    const input = parseJsonOrNull(await readBody(req));
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+    const { body, type } = await downloadWallpaper(input?.url, { signal });
+    if (res.destroyed) return;
+    res.writeHead(200, {
+      'Content-Type': type, 'Content-Length': body.length, 'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin',
+    });
+    res.end(body);
+  } catch (error) {
+    if (!res.destroyed && !res.headersSent) {
+      sendJson(res, { error: error instanceof WallpaperError ? error.message : '无法导入图片，请检查网址。' }, 400);
+    }
+  } finally {
+    res.off?.('close', stop);
+  }
+}
+
 export default {
   name: 'dsh-up-t',
 
@@ -867,7 +930,9 @@ export default {
 
     // ⓪ 心跳：证明「这个插件真的被加载并执行了」。不依赖任何服务，所以放在最前面，
     //    和注入行同一个理由 —— 越早做，越不可能因为后面的依赖不满足而漏掉。
+    clientSeen = desktopAdapter = quotaCheck = null;
     writeHeartbeat();
+    installDesktopRoutes(root, { onInstalled(version) { desktopAdapter = version; } });
 
     // ① 第一件事：注册桌面端注入行。不依赖任何服务，所以不能放进 root.inject 里。
     rowDisposers.push(root.on('webserver/index-inject', (table) => {
@@ -966,6 +1031,35 @@ export default {
         },
       }));
 
+      const quotas = createQuotaService(ctx);
+      disposers.push(ctx.webServer.register({
+        kind: 'exact',
+        path: QUOTAS_PATH,
+        auth: 'required',
+        handler: async (req, res, peer) => {
+          if (peer?.principal?.kind !== 'owner') return sendJson(res, { error: '无权访问' }, 403);
+          if (req.method !== 'GET') return sendJson(res, { error: '只接受 GET 请求' }, 405);
+          try {
+            const force = /[?&]refresh=1(?:&|$)/.test(String(req.url ?? ''));
+            const result = await quotas.get({ force });
+            // Record only the owner request and aggregate health. No balances,
+            // provider names or credential data belong in the heartbeat.
+            quotaCheck = { at: new Date().toISOString(), ok: true, providers: result.providers.length,
+              errors: result.providers.filter(p => p.status === 'error' || p.status === 'stale').length };
+            writeHeartbeat('ready', readyExtra());
+            sendJson(res, result);
+          } catch {
+            quotaCheck = { at: new Date().toISOString(), ok: false };
+            writeHeartbeat('ready', readyExtra());
+            sendJson(res, { error: '暂时无法读取额度' }, 503);
+          }
+        },
+      }));
+
+      disposers.push(ctx.webServer.register({
+        kind: 'exact', path: WALLPAPER_PATH, auth: 'required', handler: importWallpaper,
+      }));
+
       // Web 形态（宿主自己渲染 index.html 时）用 tapIndex；桌面端靠上面的注入行。
       disposers.push(ctx.webServer.tapIndex((html) => {
         if (html.includes(CLIENT_PATH)) return html;
@@ -982,6 +1076,8 @@ export default {
       // ③ 走到这里才是真的「能用」：webServer 就绪、全部路由都注册上了。再落一枚心跳，
       //    把 stage 推到 ready。这一步本身不依赖任何服务，失败也不该影响插件工作，
       //    所以 writeHeartbeat 永远不抛。
+      //    顺便记下这次在哪听 —— 端口可能是 OS 分配的，不记就只能靠外面猜。
+      serverFacts = readServerFacts(ctx.webServer);
       writeHeartbeat('ready', readyExtra());
 
       // ④ 模块宿主：与 CLI `modules` 同一份加载器。异步启动，失败只写进心跳的 modules 字段。

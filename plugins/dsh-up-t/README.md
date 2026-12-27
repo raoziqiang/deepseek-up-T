@@ -1,17 +1,28 @@
 # dsh-up-t
 
+## 桌面对话兼容性
+
+Harness 44.11.5 的桌面适配器 `dsh-llm-pi-ai` 在 `0.3.0-rc.4` 和 `0.3.0-rc.5` 上会加载
+`lib/conversation-routes.js`。它只在当前进程内生效。重新启动 Harness 后加载新代码，
+卸载插件时恢复原来的适配器。适配器升级后需重新验证内部接口，其他版本默认跳过。
+
+- `jarves` 使用 `https://jarvisai.to/v1` 时应在模型设置中选择 `openai-responses`。
+  如果旧配置仍选中了 Chat Completions，插件使用内置 Responses 编码器处理对话和自动标题。
+- 在 `billion-context` 接管压缩时，`openai/gpt-6.2-sol` 的长对话可能把工具声明放进
+  `input` 中类型为 `additional_tools` 的条目，同时把输出预算压至 16。插件仅在主对话满足这些条件时
+  恢复模型和请求允许的输出预算，省略上限时沿用模型目录的默认值。显式的小预算、标题、审核和
+  摘要请求不参与修正。输入窗口和历史记录保持原样。
+
+从仓库根目录运行 `node test/run.mjs conversation-routes`。桌面测试使用本机安装包里的
+适配器、合成消息和模拟响应，不读取真实凭据。未安装匹配版本时会跳过桌面测试。
+
 `deepseek-up-T` 的第一个自建 DSH 插件，也是 `tracks/T4-webgui` 这条线的样板。
 
 在 DSH 界面**左下角**放一个小胶囊：显示 Harness 版本 + 安装包是否被改造过，点开有细节。
 右键点它可隐藏（位置与隐藏状态都存在 `localStorage`）。
 
-另外在**设置里挂了一整页**「deepseek-up-T」（`settings.section` 槽位，`replaceRisk: none`，
-不会遮蔽任何自带界面）。这一页是 T4 那条线的正题：**用 Slot 系统挂自有面板**。
-左下的胶囊走的是更轻的注入通道，两者互不依赖 —— 胶囊是「通道可用」的证明，设置页是「槽位可用」的证明。
-
-第三处是个**开关**：设置 →「通用」里多一行「桌面鲸鱼挂件」（`settings.general.item` 槽位，同样是
-`replaceRisk: none`）。它把出货 Harness 里那条**没有任何出口**的 `window.dshWhaleCharm` 桥接上 ——
-没有它，挂件窗口永远不会出现（详见下面「★ 桌面鲸鱼挂件开关」）。
+打开右上方的悬浮按钮或按 `Alt+Shift+B` 可查看“额度与外观”。该面板提供 API 额度、开场预览、背景和正文样式。
+当前 `lib/client.js` 只负责握手，旧版管理页和桌面鲸鱼挂件开关已移除。下文有关旧入口和开发过程的说明留作历史记录。
 
 ```
 up-T · 44.0.0        ← 灰点：安装包与原版备份大小相同（很可能未被改造）
@@ -59,7 +70,9 @@ up-T · ?             ← 黄点：没有原版备份可比 / 宿主没回应
   "loadedAt": "…", "trail": [{ "stage": "apply", "at": "…" }, { "stage": "ready", "at": "…" }],
   "pid": 12345, "execPath": "…", "electron": "44.0.0", "node": "24.x", "installDir": "…",
   "clientPath": "/dsh-up-t/client.js", "statusPath": "/dsh-up-t/status.json",
-  "actionPath": "/dsh-up-t/action", "routes": ["/dsh-up-t/client.js", "…"] }
+  "actionPath": "/dsh-up-t/action", "routes": ["/dsh-up-t/client.js", "…"],
+  "server": { "host": "127.0.0.1", "port": 54639, "protocol": "http:",
+              "origin": "http://127.0.0.1:54639" } }
 ```
 
 **两枚心跳，不是一个。**「加载了」和「能用」是两件事，而最安静的坏法正好落在两者之间：
@@ -89,6 +102,31 @@ up-T · ?             ← 黄点：没有原版备份可比 / 宿主没回应
   它写的就不是我们这份副本的目录 —— 而 `doctor` 看不到它，**这正是正确的结论**。
 
 `.runtime/` 已在 `.gitignore` 里（它含本机 pid 与绝对路径，是「这一刻」的证据，不是源码）。
+
+### `server`：宿主这次到底在哪听（2026-11-03）
+
+`ready` 心跳里多一个 `server`，记 `webServer` 的 `host` / `port` / `protocol` / `origin`。
+
+**为什么需要**：`webServer` 的 `port` 允许配成 `0` ⇒ 由 OS 分配，所以**端口每次启动都可能不同**。
+`dsht accept` 原先只有一个写死的默认端口（`19387`），端口一变它就报「连不上」——
+而「连不上」和「插件没加载」在输出里长得一模一样，排查方向整个错。
+2026-11-03 真机上就踩过：默认 19387，实际在 54639 听，同一次验收换个 `--url` 就从 FAIL 变 OK。
+
+于是 `accept` 的探针地址改成按优先级兜底：`--url` > `$DSH_WEB_URL` > 心跳的 `server.origin` >
+写死的默认值；并且把**地址的出处**一起写进输出与 `--json`（`urlSource`）——
+同一个 FAIL，地址是猜来的还是宿主自己报的，修法完全不同，所以不能只报地址。
+
+两条边界：
+
+- **`getOrigin()` 会抛**（端口绑定之前，或监听没有 URL 形式时）—— 这是宿主 `dsh-host-webserver`
+  README 里写明的契约。所以 `readServerFacts()` 逐项防御：抛了就记 `null`，**绝不让心跳整枚写不出来**
+  （丢了心跳，`accept` 连 `stage` 都读不到，比没有这个功能更糟）。
+- **`accept` 不信任心跳里的 origin 的形状**：它是磁盘上的 JSON，什么都可能被写进去。
+  只接受 `http://` / `https://` 开头的字符串，其余（`42`、`{}`、`file:///…`、`javascript:…`）
+  一律回落默认值。尾斜杠会削掉，否则会拼出 `//dsh-up-t/status.json`。
+
+心跳可能是**上一个已退出进程**留下的，那 `origin` 也是过期的 —— 这不比猜默认端口更糟，
+而且 `accept` 在这种情况下会直接说「八成是心跳过期了，去看 `doctor` 的 pid」。
 
 ## ★ 握手：让渲染层自己说「我跑起来了」
 
@@ -404,21 +442,14 @@ node src\cli.mjs precheck    # 组合可用
 
 
 
-## DeepSeek 余额悬浮窗（2026-11-03）
+## 额度与外观
 
-只认 **DeepSeek 官方 API**：`GET https://api.deepseek.com/user/balance`（Bearer 鉴权）。
+桌面悬浮窗使用 `/dsh-up-t/quotas.json`。该接口只接受所有者的 GET 请求，凭据始终留在宿主中。
 
-- **样子**：科幻 × 赛博朋克，与启动动画同一套配色。大字金额，下面是赠送 / 充值，底部是更新时间与偏低阈值。
-- **状态**：正常是青色；余额 ≤ 阈值变成琥珀色并呼吸闪烁；接口说余额不足（`is_available: false`）变成红色；
-  没有密钥、离线时变灰，并写明原因。
-- **操作**：整块拖到任意位置（位置会记住，窗口缩放时自动收回可见区）；方向键也能挪，按住 Shift 一次挪得更远；
-  「⟳」或双击刷新；「–」收成小胶囊，再点一下展开；右键隐藏（控制台会打印恢复办法）。
-- **密钥**（只在宿主进程里读，渲染层永远拿不到）：先读环境变量 `DEEPSEEK_API_KEY`；
-  没有就读 `$DSH_HOME/.credentials.yaml` 的 `refs:` 段里的 `DEEPSEEK_API_KEY:` 那一行。
-- **阈值**：环境变量 `DSH_UP_T_BALANCE_LOW`（默认 CNY 10 / USD 1.5）。
-- **频率**：宿主缓存 5 分钟，出错后缓存 1 分钟；手动刷新至少隔 10 秒才真的重新请求；同一时刻只有一个请求在飞。
+- DeepSeek API 读取官方余额，多币种时优先显示 CNY。余额偏低显示琥珀色，接口报告不可用时显示红色“余额不足”。默认提醒阈值为 10 CNY 或 1.5 USD，可用 `DSH_UP_T_BALANCE_LOW` 调整。
+- OpenRouter 优先显示密钥剩余额度，未设限时尝试读取账户余额。指定了受支持的官方密钥引用时按该引用查询，否则优先使用对应路由保存的 API 密钥。读取失败或遇到不支持的授权类型时不会改查其他账户。
+- 同一服务使用不同密钥时分别显示，相同密钥只查一次。自定义地址、无可用额度接口或未配置的服务会列在“其他接口”下。
+- 可见窗口约每分钟刷新。面板使用实际读数时间，网络失败时标出上次读数。手动刷新最短间隔为 10 秒。
+- 点击卡片可固定账户。拖动按钮或面板标题可移动，右键隐藏按钮，按 `Alt+Shift+B` 找回。默认位置会避开插件页工具栏。外观偏好与处理后的背景图只保存在本机。
 
-文件：`lib/balance.js`（宿主：密钥、请求、缓存）、`assets/balance.js`（悬浮窗）。
-新增一条路由 `/dsh-up-t/balance.json`；悬浮窗脚本由宿主拼在 `/dsh-up-t/client.js` 的响应后面一起送出，
-所以**注入行不变、profile 不用动**，胶囊的 DOM 也不多一个节点；但宿主侧多了路由，要**重启 Harness 一次**才会出现。之后改悬浮窗样子只需硬刷新。
-测试：`node test/balance.test.mjs`（16 条）。
+旧接口 `/dsh-up-t/balance.json` 保留供兼容使用。执行 `node test/run.mjs balance conversation-routes` 做离线回归，启动后执行 `node src/cli.mjs accept --scope desktop` 检查本次进程的状态。
