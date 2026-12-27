@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 
 import { resolvePaths, PROJECT_ROOT } from '../../src/paths.mjs';
 
-export const DEFAULT_PLUGINS = ['dsh-up-t', 'dsh-whale-splash'];
+export const DEFAULT_PLUGINS = ['dsh-up-t', 'dsh-whale-splash', 'dsh-evaluator'];
 
 function realOrNull(p) {
   try { return fs.realpathSync.native(p); } catch { return null; }

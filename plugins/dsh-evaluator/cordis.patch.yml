@@ -1,0 +1,4 @@
+# 独立订阅任务事件，评估默认关闭。
+- insert:
+    - id: dsh-evaluator
+      name: dsh-evaluator
