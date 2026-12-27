@@ -220,7 +220,7 @@ await check('手动刷新：10 秒内的 force 不算数，之后才真的重打
 
 // ── ⑤ 宿主路由 ──────────────────────────────────────────────────
 
-await check('插件注册了 balance.json 路由；client.js 路由送出的是「胶囊 + 悬浮窗」两段', async () => {
+await check('保留 balance.json，按胶囊、外观、额度面板顺序发送客户端脚本', async () => {
   const mod = await import(pathToFileURL(path.join(PLUGIN, 'lib', 'index.js')).href);
   const routes = [];
   const root = {
@@ -253,6 +253,8 @@ await check('插件注册了 balance.json 路由；client.js 路由送出的是�
   const capsule = fs.readFileSync(path.join(PLUGIN, 'assets', 'client.js'), 'utf8');
   const panel = fs.readFileSync(path.join(PLUGIN, 'assets', 'balance.js'), 'utf8');
   assert.ok(body.startsWith(capsule), '前半段应是胶囊原文');
+  assert.ok(body.includes(fs.readFileSync(path.join(PLUGIN, 'assets', 'appearance.js'), 'utf8')));
+  assert.ok(byPath['/dsh-up-t/quotas.json']);
   assert.ok(body.endsWith(panel), '后半段应是悬浮窗原文');
   new vm.Script(body, { filename: 'client-bundle.js' }); // 拼起来仍是合法的经典脚本
 
@@ -282,10 +284,52 @@ await check('悬浮窗脚本：经典脚本、只从宿主路由取数、样式�
   const src = fs.readFileSync(path.join(PLUGIN, 'assets', 'balance.js'), 'utf8');
   new vm.Script(src, { filename: 'balance.js' });
   assert.doesNotMatch(src, /^\s*(import|export)\s/m);
-  assert.match(src, /'\/dsh-up-t\/balance\.json'/);
+  assert.match(src, /['"]\/dsh-up-t\/quotas\.json['"]/);
   assert.doesNotMatch(src, /api\.deepseek\.com/, '渲染层不该直连官方接口（那需要密钥）');
   assert.doesNotMatch(src, /DEEPSEEK_API_KEY'\s*\)|Authorization/, '渲染层不该碰密钥');
   assert.match(src, /adoptedStyleSheets/);
+});
+
+// ── ⑦ 位置：「可见」不等于「可点」────────────────────────────────
+//
+// 真机踩过的坑：Windows 上主窗口是 titleBarStyle:"hidden" + titleBarOverlay:{height:40}
+// （安装包 lib/main.js 的 createWindow），那条原生标题条由 OS 画在**所有网页内容之上**，
+// 不在页面的层叠上下文里 —— z-index 再高也收不到那片区域的点击。旧版把 y 钳到 >= 0，
+// 于是拖到最顶上之后：画得出来、点不着，位置还被存进 localStorage ⇒ 重启照样卡着，
+// 连方向键都用不上（要先点中它才有焦点）。
+//
+// 这几条钉的是**机制还在**，不是像素。真正的行为验证只能在真机重启后看
+// （这套没有假 DOM；要跑真的定位得先搭一套，见本节末尾的注）。
+await check('悬浮窗位置：上边界取自真实标题条，而不是写死的 0', () => {
+  const src = fs.readFileSync(path.join(PLUGIN, 'assets', 'balance.js'), 'utf8');
+  assert.match(src, /navigator\.windowControlsOverlay/,
+    '必须问 Window Controls Overlay 要标题条的真实高度，不许拍一个常数');
+  assert.match(src, /getTitlebarAreaRect/);
+  assert.match(src, /function topInset\(/);
+  // 钳位必须用 topInset()，不能再出现「下界写死 0」的那种写法。
+  assert.match(src, /Math\.max\(top,\s*y\)/,
+    'y 的下界必须是 topInset()，不是 0');
+  assert.doesNotMatch(src, /y\s*=\s*Math\.min\(Math\.max\(0,\s*y\)/,
+    '这正是旧版那条 bug：下界 0 允许它停在标题条底下');
+  assert.match(src, /visible/, 'overlay 不可见时（全屏等）不该凭空缩掉一条可用区域');
+});
+
+await check('悬浮窗位置：存档里的坏坐标会被自愈写回，并留一个手动复位出口', () => {
+  const src = fs.readFileSync(path.join(PLUGIN, 'assets', 'balance.js'), 'utf8');
+  assert.match(src, /function resetPos\(/);
+  assert.match(src, /resetPos: resetPos/,
+    'resetPos 必须挂到 window.__DSH_UP_T_BALANCE__ 上 —— 卡住时控制台是唯一的出口');
+  // 只在内存里钳不算修：存档里那个点不着的坐标会一直留着，每次启动都要靠钳救一次。
+  assert.match(src, /placed\.x !== pos\.x \|\| placed\.y !== pos\.y/,
+    '启动时发现存档位置被钳动了，就要写回去（自愈一次，下次才干净）');
+  assert.match(src, /save\(placed\)/);
+});
+
+await check('悬浮窗在 macOS 的窗口拖拽区上也点得到（no-drag）', () => {
+  const src = fs.readFileSync(path.join(PLUGIN, 'assets', 'balance.js'), 'utf8');
+  // darwin 下侧边栏顶部条与 logo 行带 [data-window-drag]，那是唯一的 darwin drag 规则；
+  // 拖拽区的点击在 OS 层被窗口吃掉，盖在上面也没用，除非自己声明 no-drag。
+  assert.match(src, /-webkit-app-region:\s*no-drag/);
 });
 
 // ── 汇总 ────────────────────────────────────────────────────────

@@ -14,23 +14,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { P, fail } from '../lib/harness.mjs';
-
-const HEAD = 16;
-
-function loadArchive(file) {
-  const fd = fs.openSync(file, 'r');
-  const head = Buffer.alloc(HEAD);
-  fs.readSync(fd, head, 0, HEAD, 0);
-  const jsonLength = head.readUInt32LE(12);
-  const jsonBuf = Buffer.alloc(jsonLength);
-  let got = 0;
-  while (got < jsonLength) {
-    const r = fs.readSync(fd, jsonBuf, got, jsonLength - got, HEAD + got);
-    if (r <= 0) throw new Error(`归档头读取中断：${got}/${jsonLength}`);
-    got += r;
-  }
-  return { fd, header: JSON.parse(jsonBuf.toString('utf8')), dataOffset: HEAD + jsonLength };
-}
+import { openAsar, readPackedEntry } from '../../src/asar.mjs';
 
 function collect(header) {
   const map = new Map();
@@ -44,18 +28,6 @@ function collect(header) {
     }
   }
   return map;
-}
-
-function readRange(fd, dataOffset, meta) {
-  const size = Number(meta.size);
-  const buf = Buffer.alloc(size);
-  let got = 0;
-  while (got < size) {
-    const r = fs.readSync(fd, buf, got, size - got, dataOffset + Number(meta.offset) + got);
-    if (r <= 0) break;
-    got += r;
-  }
-  return buf;
 }
 
 function main() {
@@ -78,8 +50,8 @@ function main() {
     if (!fs.existsSync(f)) return fail(`归档不存在：${f}`);
   }
 
-  const orig = loadArchive(originalPath);
-  const next = loadArchive(newPath);
+  const orig = openAsar(originalPath);
+  const next = openAsar(newPath);
   const a = collect(orig.header);
   const b = collect(next.header);
 
@@ -103,8 +75,8 @@ function main() {
       problems.push(`SIZE differs: ${p} ${meta.size} -> ${other.size}`);
       continue;
     }
-    const x = readRange(orig.fd, orig.dataOffset, meta);
-    const y = readRange(next.fd, next.dataOffset, other);
+    const x = readPackedEntry(orig.fd, orig.dataOffset, meta);
+    const y = readPackedEntry(next.fd, next.dataOffset, other);
     if (!x.equals(y)) {
       const ha = crypto.createHash('sha256').update(x).digest('hex').slice(0, 12);
       const hb = crypto.createHash('sha256').update(y).digest('hex').slice(0, 12);
@@ -121,7 +93,8 @@ function main() {
   const unpackedDiffs = problems.filter((p) => p.startsWith('UNPACKED'));
   let ok;
   if (expected === null) ok = problems.length === 0;
-  else ok = problems.length === expected && byteDiffs.length === 0 && unpackedDiffs.length === 0;
+  else ok = problems.length === expected
+    && problems.every((p) => p.startsWith('SIZE differs:') || p.startsWith('ADDED:'));
 
   if (json) {
     process.stdout.write(`${JSON.stringify({

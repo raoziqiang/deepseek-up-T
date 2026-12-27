@@ -24,6 +24,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readPatchDecl } from '../src/patchdecl.mjs';
@@ -33,7 +34,26 @@ import { readAsarHeader, listAsarPaths, readAsarEntry } from '../src/asar.mjs';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const P = resolvePaths();
-const STAGED = path.join(PROJECT_ROOT, 'state', 'staged', 'app.asar');
+/**
+ * 这一套只需要**一份可读的暂存包**来核对条目引用，它从不写暂存包。
+ *
+ * 所以：现场那份在就直接只读它（快，而且那正是将要落盘的东西）；不在才自己建一份，
+ * 但要建到 scratch 下并在结尾删掉 —— **绝不能**顺手在现场补一个。
+ * 现场的 state/staged/ 是落盘流程的输入：跑完测试在那儿留一份产物，`accept` 的
+ * 「这次验收的是最新构建」就会拿它当判据，`install.mjs` 也会把它落盘，而两者都不报错。
+ * （旧版就是「没有就在现场建一个」，于是每次跑套件都在现场留下一个待落盘的产物。）
+ */
+const SCRATCH = path.join(PROJECT_ROOT, 'state', 'cmp');
+const REAL_STAGED = P.stagedFile;
+const OWN_STAGED = path.join(SCRATCH, 'assets-staged', 'app.asar');
+const realStagedExisted = fs.existsSync(REAL_STAGED);
+const STAGED = realStagedExisted ? REAL_STAGED : OWN_STAGED;
+/** 现场暂存目录的清单快照（不存在 = null）。结尾要原样核对，含 tree/。 */
+const REAL_STAGED_DIR = path.dirname(REAL_STAGED);
+const snapRealStagedDir = () => (fs.existsSync(REAL_STAGED_DIR)
+  ? fs.readdirSync(REAL_STAGED_DIR).sort()
+  : null);
+const realStagedDirBefore = snapRealStagedDir();
 
 let bad = 0;
 let skipped = 0;
@@ -138,11 +158,19 @@ export function loosenedCsp(originalText, newText) {
 // 空着是常态 —— 原版加载过的东西，替换版没有理由不加载。
 const ALLOW_DROPPED = new Map();
 
-// ── 准备：暂存包（没有就先构建一次）──
-if (!fs.existsSync(STAGED)) {
-  console.log(`暂存包不存在，先构建一次：${STAGED}`);
+// ── 准备：暂存包（现场有就只读用；没有才建一份自己的，结尾删掉）──
+if (STAGED === REAL_STAGED) {
+  console.log(`复用现场的暂存包（只读）：${STAGED}`);
+} else {
+  console.log(`现场没有暂存包，建一份自己的（不碰 state/staged/）：${STAGED}`);
+  fs.mkdirSync(path.dirname(OWN_STAGED), { recursive: true });
+  // 用 DSH_UP_T_STAGED_DIR，**不要**用 --out：`--out` 只改归档的落点，暂存**树**仍写
+  // 默认的 state/staged/tree —— 于是现场照样被创建出一个 state/staged/ 目录。
+  // 这个变量同时移动 STAGED_ASAR 与 STAGED_TREE（见 vendor/lib/harness.mjs）。
   const built = spawnSync(process.execPath, ['vendor/whale/build.mjs'], {
-    cwd: PROJECT_ROOT, stdio: 'inherit',
+    cwd: PROJECT_ROOT,
+    stdio: 'inherit',
+    env: { ...process.env, DSH_UP_T_STAGED_DIR: path.dirname(OWN_STAGED) },
   });
   if (built.status !== 0) {
     console.error('build.mjs 没能产出暂存包，后面的检查无法进行。');
@@ -173,6 +201,8 @@ const items = decls.flatMap((d) => d.items.map((it) => ({ ...it, declFile: d.fil
 // ── 1. 不变量 A：被改动的 HTML 引用的资源必须都在归档里 ──
 console.log('\n── 1. 引用完整性（insert/replace 的 HTML）──');
 const touchedHtml = items.filter((it) => /\.html$/i.test(it.path ?? '') && it.action !== undefined);
+check('声明不再替换原版欢迎页', !touchedHtml.some((it) => it.path === 'renderer/welcome.html'));
+touchedHtml.push({ path: 'renderer/welcome.html', action: 'unchanged' });
 let refsChecked = 0;
 let missingTotal = 0;
 for (const it of touchedHtml) {
@@ -198,9 +228,9 @@ for (const it of touchedHtml) {
 }
 console.log(`    共检查 ${touchedHtml.length} 个页面、${refsChecked} 条引用`);
 
-// ── 2. 不变量 B：replace 不许丢掉原版引用过的东西、也不许收紧 CSP ──
-console.log('\n── 2. 替换页与原版的差集（只对 action: replace）──');
-const replaced = items.filter((it) => it.action === 'replace' && /\.html$/i.test(it.path ?? ''));
+// ── 2. 所有改过的既有页面都必须保留原版引用与 CSP ──
+console.log('\n── 2. 既有页面与原版的差集 ──');
+const replaced = touchedHtml.filter((it) => it.action !== 'insert');
 let droppedTotal = 0;
 let cspTotal = 0;
 if (!haveBackup) {
@@ -215,6 +245,11 @@ if (!haveBackup) {
     }
     const dropped = droppedRefs(before, after).filter((r) => !ALLOW_DROPPED.has(`${it.path}:${r}`));
     const loosened = loosenedCsp(before, after);
+    if (it.action === 'unchanged') {
+      check(`${it.path} 与原版完全一致`, before === after);
+    } else if (it.action === 'patch') {
+      check(`${it.path} 保留原版 CSP`, isDeepStrictEqual(cspOf(before), cspOf(after)));
+    }
     droppedTotal += dropped.length;
     cspTotal += loosened.length;
     check(`${it.path} 没丢掉原版引用过的资源`, dropped.length === 0, dropped.length ? `丢了：${dropped.join('、')}` : '');
@@ -313,20 +348,32 @@ if (welcomeAfter === null) {
   check('暂存包里有 renderer/welcome.html', false);
 } else {
   const refsAfter = refs(welcomeAfter);
-  for (const need of ['../lib/welcome/welcome.js', '../lib/welcome/welcome.css', '../lib/welcome/cyber-splash.js']) {
+  for (const need of ['../lib/welcome/welcome.js', '../lib/welcome/welcome.css']) {
     check(`welcome.html 仍然加载 ${need}`, refsAfter.has(need));
   }
-  check('welcome.html 不再指向不存在的 ../lib/welcome/whale-splash.js', !refsAfter.has('../lib/welcome/whale-splash.js'));
-  check('welcome.html 指向真实存在的 whale-splash.js', refsAfter.has('whale-splash.js'), `归档里有 renderer/whale-splash.js：${stagedPaths.has('renderer/whale-splash.js')}`);
+  check('welcome.html 不自动加载旧动画和挂件', !/whale-stage|whale-splash\.js|cyber-splash\.js|whale\.css|pendant\.html/i.test(welcomeAfter));
+  check('归档里没有旧欢迎页控制器', !stagedPaths.has('renderer/whale-splash.js'));
   check('CSP 里仍有 font-src', (cspOf(welcomeAfter) ?? new Map()).has('font-src'));
 }
 
 // ── 5. 反空洞：确认这次检查确实覆盖到了东西 ──
 console.log('\n── 5. 这次检查的覆盖面 ──');
-check('检查了声明里的每一个 HTML（不少于 2 个）', touchedHtml.length >= 2, `实际 ${touchedHtml.length}`);
+check('检查两项手动页面及原版欢迎页', touchedHtml.length >= 3, `实际 ${touchedHtml.length}`);
 check('至少核对了 6 条引用', refsChecked >= 6, `实际 ${refsChecked}`);
-check('至少有一个 action: replace 页面参与与原版比对', replaced.length >= 1 || !haveBackup, `实际 ${replaced.length}`);
-if (!haveBackup) skip('replace 页面数量断言', '没有原版备份可比');
+check('欢迎页参与与原版比对', replaced.some((it) => it.path === 'renderer/welcome.html'), `实际 ${replaced.length}`);
+
+// ── 6. 不留痕：现场的 state/staged/ 不许被这一套写出来 ──
+// 它是落盘流程的输入：留一份在那儿，`accept` 会拿它当「验收的是最新构建」的判据，
+// `install.mjs` 也会把它落盘 —— 两者都不报错，是最难发现的那一类。
+if (STAGED === OWN_STAGED) {
+  fs.rmSync(path.dirname(OWN_STAGED), { recursive: true, force: true });
+  check('自己那份暂存包已清理', !fs.existsSync(OWN_STAGED));
+}
+// 整个目录都要比，不能只比 app.asar：`--out` 只改归档落点，暂存**树**会照样在现场
+// 建出 state/staged/tree —— 只盯 app.asar 的断言会放过它（第一版就放过了）。
+check('现场的 state/staged/ 整个目录没被这一套动过（包括 tree/）',
+  JSON.stringify(realStagedDirBefore) === JSON.stringify(snapRealStagedDir()),
+  `跑前 ${JSON.stringify(realStagedDirBefore)} / 跑后 ${JSON.stringify(snapRealStagedDir())}`);
 
 console.log(`\n${bad === 0 ? '全部通过' : `${bad} 条失败`}${skipped ? `（跳过 ${skipped} 项）` : ''}`);
 process.exit(bad === 0 ? 0 : 1);

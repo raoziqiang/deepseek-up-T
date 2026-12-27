@@ -14,29 +14,9 @@
 // 不要去读源码仓库——三者版本可能不同（见 docs/02-architecture.md）。
 import fs from 'node:fs';
 import { P, fail } from '../lib/harness.mjs';
+import { openAsar, readPackedEntry } from '../../src/asar.mjs';
 
-const HEAD = 16;
-
-/** 读归档头，返回 `{ header, dataOffset }`。 */
-export function loadArchive(file) {
-  const fd = fs.openSync(file, 'r');
-  try {
-    const head = Buffer.alloc(HEAD);
-    fs.readSync(fd, head, 0, HEAD, 0);
-    const jsonLength = head.readUInt32LE(12);
-    const jsonBuf = Buffer.alloc(jsonLength);
-    let got = 0;
-    while (got < jsonLength) {
-      const r = fs.readSync(fd, jsonBuf, got, jsonLength - got, HEAD + got);
-      if (r <= 0) throw new Error(`归档头读取中断：${got}/${jsonLength}`);
-      got += r;
-    }
-    return { fd, header: JSON.parse(jsonBuf.toString('utf8')), dataOffset: HEAD + jsonLength };
-  } catch (error) {
-    fs.closeSync(fd);
-    throw error;
-  }
-}
+export { openAsar as loadArchive };
 
 /** 深度优先遍历叶子，产出 `[路径, 元数据]`，路径以 `/` 分隔且无前导斜杠。 */
 export function* walkFiles(header) {
@@ -58,15 +38,7 @@ export function readEntry(archive, meta, dataOffset, fd) {
     const rel = meta.path ?? '';
     return fs.readFileSync(`${side}/${rel}`);
   }
-  const size = Number(meta.size);
-  const buf = Buffer.alloc(size);
-  let got = 0;
-  while (got < size) {
-    const r = fs.readSync(fd, buf, got, size - got, dataOffset + Number(meta.offset) + got);
-    if (r <= 0) break;
-    got += r;
-  }
-  return buf;
+  return readPackedEntry(fd, dataOffset, meta);
 }
 
 export function collectEntries(header) {
@@ -90,7 +62,7 @@ function main() {
   const archive = archiveFlag >= 0 ? argv[archiveFlag + 1] : P.asar;
   if (!archive || !fs.existsSync(archive)) return fail(`归档不存在：${archive}`);
 
-  const { fd, header, dataOffset } = loadArchive(archive);
+  const { fd, header, dataOffset } = openAsar(archive);
   try {
     if (getFlag >= 0) {
       const inner = argv[getFlag + 1];

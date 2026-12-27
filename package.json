@@ -18,6 +18,7 @@
     "baseline": "node src/cli.mjs baseline write",
     "upgrade": "node src/cli.mjs upgrade",
     "test": "node test/run.mjs",
+    "test:isolated": "node test/isolated.mjs",
     "test:upgrade": "node test/run.mjs upgrade",
     "test:plugin": "node test/run.mjs plugin",
     "test:skill": "node test/run.mjs skill",

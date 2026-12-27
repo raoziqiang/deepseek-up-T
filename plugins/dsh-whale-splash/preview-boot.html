@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DeepSeek Harness · 轨道晨曦</title>
+<style>
+  body{display:grid;place-items:center;height:100vh;margin:0;background:#04081a;color:#b6d4fa;font-family:system-ui,sans-serif}
+  button{font:inherit;color:inherit;cursor:pointer;border:1px solid #49709c;padding:12px 28px;border-radius:8px;background:#101e37}
+</style>
+<body>
+<button id="replay">重新播放启动动画</button>
+<script src="assets/splash.js"></script>
+<script>
+  document.getElementById('replay').onclick = () => window.dispatchEvent(new Event('dsh-up-t:replay'));
+</script>
+</body>
+</html>

@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT = path.resolve(HERE, '..');
-const WORKSPACE = path.resolve(PROJECT, '..');
+const WORKSPACE = process.env.DSH_UP_T_WORKSPACE || path.resolve(PROJECT, '..');
 
 const SKILL_NAME = 'deepseek-up-t';
 const BUNDLE = path.join(PROJECT, '.dsh', 'skills', SKILL_NAME);

@@ -1,9 +1,7 @@
 // Patch lib/main.js in the packed app.asar to add the desktop whale charm window.
 //
-// The charm is an optional, frameless, transparent, always-on-top window that
-// survives independently of the Harness window. It is disabled by default and
-// enabled from the app's settings (which writes the same preference document the
-// patch reads).
+// The legacy charm and replay are manual IPC actions only. Leave the initial
+// window alone even when an older version saved an enabled preference.
 //
 // This script performs a small number of exact string replacements against the
 // shipped main.js. Every anchor is asserted to exist exactly once, so a version
@@ -71,8 +69,6 @@ const readCharmState = () => {
 let charmWindow;
 let charmDragOrigin;
 let charmPersistTimer;
-let charmFadeTimer;
-let charmRevealDeferred = false;
 const writeCharmState = (next) => {
 	const current = readCharmState();
 	const merged = { ...current, ...next };
@@ -91,57 +87,20 @@ const clampCharmPosition = (x, y) => {
 		y: Math.round(Math.min(Math.max(y, area.y), area.y + area.height - CHARM_SIZE))
 	};
 };
-/** Fade the native charm in after the startup scene has closed. */
-const fadeCharmIn = (window) => {
-	if (window === void 0 || window.isDestroyed()) return;
-	if (charmFadeTimer !== void 0) {
-		clearTimeout(charmFadeTimer);
-		charmFadeTimer = void 0;
-	}
-	if (typeof window.setOpacity !== "function") {
-		window.showInactive();
-		window.moveTop();
-		return;
-	}
-	window.setOpacity(0);
-	window.showInactive();
-	window.moveTop();
-	const startedAt = Date.now();
-	const tick = () => {
-		if (window.isDestroyed()) {
-			charmFadeTimer = void 0;
-			return;
-		}
-		const progress = Math.min(1, (Date.now() - startedAt) / 480);
-		window.setOpacity(1 - Math.pow(1 - progress, 3));
-		if (progress < 1) charmFadeTimer = setTimeout(tick, 16);
-		else charmFadeTimer = void 0;
-	};
-	tick();
-};
 const destroyCharm = () => {
 	if (charmWindow !== void 0 && !charmWindow.isDestroyed()) charmWindow.destroy();
 	charmWindow = void 0;
 	charmDragOrigin = void 0;
-	if (charmFadeTimer !== void 0) {
-		clearTimeout(charmFadeTimer);
-		charmFadeTimer = void 0;
-	}
 	if (charmPersistTimer !== void 0) {
 		clearTimeout(charmPersistTimer);
 		charmPersistTimer = void 0;
 	}
 };
-	/** Create the charm window at its persisted position, and show it. */
-const showCharm = async ({ fadeIn = false } = {}) => {
-	if (charmRevealDeferred) return charmWindow;
+/** Show the charm only in response to an explicit command. */
+const showCharm = async () => {
 	if (charmWindow !== void 0 && !charmWindow.isDestroyed()) {
-		if (fadeIn) fadeCharmIn(charmWindow);
-		else {
-			if (typeof charmWindow.setOpacity === "function") charmWindow.setOpacity(1);
-			charmWindow.showInactive();
-			charmWindow.moveTop();
-		}
+		charmWindow.showInactive();
+		charmWindow.moveTop();
 		return charmWindow;
 	}
 	const saved = readCharmState();
@@ -178,7 +137,6 @@ const showCharm = async ({ fadeIn = false } = {}) => {
 			webSecurity: true
 		}
 	});
-	if (fadeIn && typeof window.setOpacity === "function") window.setOpacity(0);
 	charmWindow = window;
 	// Float above full-screen apps too, without stealing focus.
 	window.setAlwaysOnTop(true, "screen-saver");
@@ -193,13 +151,9 @@ const showCharm = async ({ fadeIn = false } = {}) => {
 		if (charmWindow === window) charmWindow = void 0;
 	});
 	window.once("ready-to-show", () => {
-		if (!window.isDestroyed() && !charmRevealDeferred) {
-			if (fadeIn) fadeCharmIn(window);
-			else {
-				if (typeof window.setOpacity === "function") window.setOpacity(1);
-				window.showInactive();
-				window.moveTop();
-			}
+		if (!window.isDestroyed()) {
+			window.showInactive();
+			window.moveTop();
 		}
 	});
 	try {
@@ -222,16 +176,10 @@ const setCharmEnabled = async (enabled) => {
 /** The replay window matches the active window (or full display work area) to seamlessly fill the view. */
 /** Safety net only: the replay page closes its own window when it is done. */
 const REPLAY_MAX_MS = 2e4;
-/** The boot splash plays once per app process (openInitialWindow can run again, e.g. after recovery). */
-let bootSplashPlayed = false;
 let charmReplayWindow;
 let charmReplayGuard;
-/** Play the startup animation once, in a short-lived non-interactive window. */
-const replaySplash = async ({ revealCharmAfter = false } = {}) => {
-	if (revealCharmAfter) {
-		charmRevealDeferred = true;
-		if (charmWindow !== void 0 && !charmWindow.isDestroyed()) charmWindow.hide();
-	}
+/** Replay the legacy animation on demand. */
+const replaySplash = async () => {
 	if (charmReplayWindow !== void 0 && !charmReplayWindow.isDestroyed()) charmReplayWindow.destroy();
 	charmReplayWindow = void 0;
 	if (charmReplayGuard !== void 0) {
@@ -289,12 +237,6 @@ const replaySplash = async ({ revealCharmAfter = false } = {}) => {
 		if (charmReplayGuard !== void 0) {
 			clearTimeout(charmReplayGuard);
 			charmReplayGuard = void 0;
-		}
-		if (revealCharmAfter) {
-			charmRevealDeferred = false;
-			if (readCharmState().enabled) showCharm({ fadeIn: true }).catch((error) => {
-				console.error("desktop charm: could not fade in", error);
-			});
 		}
 	};
 	window.once("closed", clear);
@@ -387,7 +329,7 @@ const installCharmHandlers = () => {
 	});
 	ipcMain.handle(CHARM_IPC.state, async (event) => {
 		assertDesktopSender(event, ["app", "platform"]);
-		return readCharmState().enabled;
+		return charmWindow !== void 0 && !charmWindow.isDestroyed();
 	});
 	ipcMain.handle(CHARM_IPC.action, async (event, action) => {
 		if (action === "enable") {
@@ -448,74 +390,36 @@ replaceOnce(
 // `readFileSync`/`writeFileSync`（新版的 esbuild 产物里就有），再插一行同名绑定
 // 会让整个主进程报 `SyntaxError: Identifier 'readFileSync' has already been declared`
 // ——语法没错、锚点全中、补丁"成功"，但应用起不来。所以这里只补缺的那些名字。
-const IMPORT_ANCHOR = 'import { fileURLToPath } from "node:url";'
-const FS_NEEDED = ['readFileSync', 'writeFileSync']
-const fsImported = new Set(
-  [...text.matchAll(/import\s*\{([^}]*)\}\s*from\s*["']node:fs["']/g)]
-    .flatMap((m) => m[1].split(','))
-    .map((clause) => clause.trim().split(/\s+as\s+/).pop().trim())
-    .filter(Boolean),
-)
-const fsMissing = FS_NEEDED.filter((name) => !fsImported.has(name))
-if (fsMissing.length > 0) {
-  replaceOnce(
-    'node:fs import',
-    IMPORT_ANCHOR,
-    `${IMPORT_ANCHOR}\nimport { ${fsMissing.join(', ')} } from "node:fs";`,
-  )
-} else {
-  console.log(`patch-main: node:fs import already present (${FS_NEEDED.join(', ')})`)
+// 44.11 加入了默认导入 fs、url 和命名导入 sharedTexture。
+// 只补挂件依赖的绑定，保留宿主导入的顺序、别名和新增成员。
+const imports = [...text.matchAll(/^import\s+(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*["']([^"']+)["'];/gm)]
+const electronImports = imports.filter((m) => m[2] === 'electron')
+if (electronImports.length !== 1) throw new Error('patch-main: expected one electron import')
+const additions = []
+for (const [moduleName, required] of [
+  ['node:fs', ['readFileSync', 'writeFileSync']],
+  ['node:path', ['join']],
+  ['node:url', ['fileURLToPath']],
+  ['electron', ['BrowserWindow', 'Menu', 'app', 'ipcMain', 'screen']],
+]) {
+  const names = imports.filter((m) => m[2] === moduleName)
+    .flatMap((m) => m[1].split(',').map((s) => s.trim()))
+  const missing = required.filter((name) => !names.includes(name))
+  if (missing.length) additions.push(`import { ${missing.join(', ')} } from "${moduleName}";`)
+}
+if (additions.length) {
+  const anchor = electronImports[0][0]
+  replaceOnce('charm imports', anchor, [anchor, ...additions].join('\n'))
 }
 
-const ELECTRON_ANCHOR = 'import { BrowserWindow, Menu, Notification, Tray, WebContentsView, app, clipboard, dialog, ipcMain, nativeImage, nativeTheme, net, powerMonitor, protocol, session, shell, systemPreferences } from "electron";'
-const electronNames = new Set(
-  ELECTRON_ANCHOR.replace(/^import\s*\{|\}\s*from\s*"electron";$/g, '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean),
-)
-if (electronNames.has('screen')) {
-  console.log('patch-main: electron screen import already present')
-} else {
-  replaceOnce(
-    'electron screen import',
-    ELECTRON_ANCHOR,
-    ELECTRON_ANCHOR.replace('protocol, session', 'protocol, screen, session'),
-  )
-}
-
-// ── 3. At launch: play the boot splash, then restore the charm ────────────────
-// The welcome window (where the splash used to live) only opens for sign-in, so a
-// signed-in user never saw it. Play it in the replay overlay instead: before any
-// window exists the overlay covers the cursor's display, then collapses away to
-// reveal Harness. `revealCharmAfter` holds the charm back until the splash is done
-// (showCharm returns early while the reveal is deferred).
-replaceOnce(
-  'startup hook',
-  '\tconst openInitialWindow = async () => {\n\t\tif (quitting || recovery.active) return;',
-  `\tconst openInitialWindow = async () => {
-		if (quitting || recovery.active) return;
-		// The whale charm restores itself before any window is shown.
-		installCharmHandlers();
-		if (!bootSplashPlayed) {
-			bootSplashPlayed = true;
-			replaySplash({ revealCharmAfter: true }).catch((error) => {
-				console.error("boot splash: could not play", error);
-			});
-		}
-		if (readCharmState().enabled) showCharm().catch((error) => {
-			console.error("desktop charm: could not restore", error);
-		});`,
-)
-
-// ── 4. Tear the charm down with the rest of the desktop shell ────────────────
+// ── 3. Tear the charm down with the rest of the desktop shell ────────────────
 replaceOnce(
   'quit teardown',
   '\t\tif (welcomeWindow !== void 0 && !welcomeWindow.isDestroyed()) welcomeWindow.hide();\n\t\tif (mainWindow !== void 0 && !mainWindow.isDestroyed()) mainWindow.hide();',
   '\t\tif (welcomeWindow !== void 0 && !welcomeWindow.isDestroyed()) welcomeWindow.hide();\n\t\tif (mainWindow !== void 0 && !mainWindow.isDestroyed()) mainWindow.hide();\n\t\tdestroyCharm();\n\t\tif (charmReplayWindow !== void 0 && !charmReplayWindow.isDestroyed()) charmReplayWindow.destroy();',
 )
 
-// ── 5. Let the settings UI read and change the preference ────────────────────
+// ── 4. Let the settings UI read and change the preference ────────────────────
 // The Platform renderer (hostname "platform") hosts the settings surface.
 replaceOnce(
   'settings IPC',

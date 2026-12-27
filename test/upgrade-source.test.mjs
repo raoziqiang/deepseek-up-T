@@ -14,7 +14,15 @@ const backup = path.join(resources, 'app.asar.whale-backup');
 const marker = path.join(fake, 'upgrade-marker.txt');
 const staged = path.join(fake, 'staged.asar');
 const rehearsal = path.join(fake, 'rehearsal.asar');
-const env = { ...process.env, DSH_UP_T_INSTALL_DIR: fake };
+// DSH_UP_T_STAGED_DIR 也要给：下面用 `build.mjs --out <staged>` 把**归档**引到 fake 里，
+// 但 `--out` 只改归档落点 —— 暂存**树**仍写默认的 state/staged/tree，于是跑完测试会在
+// 现场建出一个 state/staged/ 目录（里面是半份构建产物，没有 app.asar）。
+// 这个变量同时移动 STAGED_ASAR 与 STAGED_TREE（见 vendor/lib/harness.mjs）。
+const env = {
+  ...process.env,
+  DSH_UP_T_INSTALL_DIR: fake,
+  DSH_UP_T_STAGED_DIR: path.join(fake, 'staged-dir'),
+};
 const run = (args, opts = {}) => spawnSync(process.execPath, args, {
   cwd: root, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts,
 });
@@ -25,6 +33,11 @@ const assert = (condition, message) => {
 };
 
 if (!fake.startsWith(path.join(root, 'state', 'cmp') + path.sep)) throw new Error('测试目录越界');
+
+/** 现场暂存目录的清单快照（不存在 = null）。结尾要原样核对，含 tree/。 */
+const realStagedDir = path.join(root, 'state', 'staged');
+const snapRealStagedDir = () => (fs.existsSync(realStagedDir) ? fs.readdirSync(realStagedDir).sort() : null);
+const realStagedDirBefore = snapRealStagedDir();
 fs.rmSync(fake, { recursive: true, force: true });
 fs.mkdirSync(resources, { recursive: true });
 try {
@@ -54,6 +67,9 @@ try {
   const stale = run(['vendor/whale/install.mjs', '--yes', '--staged', staged, '--to', rehearsal]);
   assert(stale.status === 1 && /旧备份/.test(stale.stderr), '错用旧备份必须拒绝');
   assert(await sha256(asar) === newHash && await sha256(backup) === oldHash, '拒绝时安装目录仍未改动');
+  // 现场的 state/staged/ 是落盘流程的输入，这一套不许在那儿留下任何东西（含 tree/）。
+  assert(JSON.stringify(snapRealStagedDir()) === JSON.stringify(realStagedDirBefore),
+    `现场 state/staged/ 被动了：跑前 ${JSON.stringify(realStagedDirBefore)} / 跑后 ${JSON.stringify(snapRealStagedDir())}`);
 } finally {
   fs.rmSync(fake, { recursive: true, force: true });
 }

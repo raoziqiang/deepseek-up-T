@@ -27,7 +27,8 @@ const STATUS_PATH = '/dsh-up-t/status.json';
 const ACTION_PATH = '/dsh-up-t/action';
 const SEEN_PATH = '/dsh-up-t/seen';
 const BALANCE_PATH = '/dsh-up-t/balance.json';
-const ALL_ROUTES = [CLIENT_PATH, STATUS_PATH, ACTION_PATH, SEEN_PATH, BALANCE_PATH];
+const WALLPAPER_PATH = '/dsh-up-t/wallpaper';
+const ALL_ROUTES = [CLIENT_PATH, STATUS_PATH, ACTION_PATH, SEEN_PATH, BALANCE_PATH, '/dsh-up-t/quotas.json', WALLPAPER_PATH];
 
 const results = [];
 function check(name, fn) {
@@ -111,6 +112,12 @@ function makeHarness() {
     webServer: {
       register(route) { state.routes.push(route); return () => {}; },
       tapIndex(fn) { state.tapIndexFns.push(fn); return () => {}; },
+      // 监听事实：真实服务有这四样（见 dsh-host-webserver 的 README）。端口允许配成 0 ⇒
+      // 由 OS 分配，所以插件必须把**实际**监听处记进心跳，外面才探得到。
+      host: '127.0.0.1',
+      port: 54639,
+      protocol: 'http:',
+      getOrigin() { return 'http://127.0.0.1:54639'; },
     },
     effect(fn) { state.ctxEffects.push(fn); return () => {}; },
   };
@@ -236,8 +243,8 @@ check('依赖就绪前就已经注册了注入行（这是桌面端能看到挂�
   settle();
 });
 
-check('依赖就绪后注册了 client.js / status.json / action / seen / balance.json 五条精确路由', () => {
-  assert.equal(state.routes.length, 5);
+check('依赖就绪后注册了包括图片导入的七条精确路由', () => {
+  assert.equal(state.routes.length, 7);
   const byPath = Object.fromEntries(state.routes.map((r) => [r.path, r]));
   assert.deepEqual(Object.keys(byPath).sort(), ALL_ROUTES.slice().sort());
   for (const r of state.routes) {
@@ -255,9 +262,47 @@ check('依赖就绪后心跳推进到 ready，并记下路由与完整的 trail'
   assert.ok(beat.at >= beat.loadedAt, `at(${beat.at}) 不该早于 loadedAt(${beat.loadedAt})`);
 });
 
+// ── 监听事实：外面要靠它才知道该探哪个端口 ─────────────────────
+//
+// 为什么这几条必须有测试盯着：`webServer` 的 port 允许配成 0 ⇒ 由 OS 分配，端口每次启动都可能
+// 不同。不记进心跳，`dsht accept` 就只能猜一个写死的默认端口，猜错时报的是「连不上」——
+// 与「插件没加载」在输出里长得一模一样。2026-11-03 真机上就为此误判过一次。
+
+check('ready 心跳记下宿主这次在哪听（host / port / protocol / origin）', () => {
+  const beat = JSON.parse(readFileSync(mod.heartbeatPath, 'utf8'));
+  assert.deepEqual(beat.server, {
+    host: '127.0.0.1', port: 54639, protocol: 'http:', origin: 'http://127.0.0.1:54639',
+  });
+});
+
+check('origin 是 accept 直接拿去用的那一条，必须是可拼接的根 URL（无尾斜杠）', () => {
+  const beat = JSON.parse(readFileSync(mod.heartbeatPath, 'utf8'));
+  assert.ok(/^https?:\/\/[^/]+$/.test(beat.server.origin), `不是干净的根 URL：${beat.server.origin}`);
+});
+
+// 这是从宿主 README 读来的契约，不是猜的：「getOrigin() 在端口绑定之前、或监听没有 URL 形式时
+// 会抛」。心跳绝不该因此整枚丢掉 —— 丢了的话 accept 连 stage 都读不到，退化得比没有这个功能更糟。
+check('getOrigin() 抛错时：origin 为 null，其余事实照记，且不抛', () => {
+  const facts = mod.readServerFacts({
+    host: '127.0.0.1', port: 0, protocol: 'http:',
+    getOrigin() { throw new Error('listener is not bound yet'); },
+  });
+  assert.deepEqual(facts, { host: '127.0.0.1', port: 0, protocol: 'http:', origin: null });
+});
+
+check('webServer 整个缺席 / 字段缺失也不抛，一律记成 null（绝不编一个地址出来）', () => {
+  assert.deepEqual(mod.readServerFacts(undefined),
+    { host: null, port: null, protocol: null, origin: null });
+  assert.deepEqual(mod.readServerFacts({}),
+    { host: null, port: null, protocol: null, origin: null });
+  // 旧宿主可能压根没有 getOrigin 这个方法（可选调用，不能炸）。
+  assert.deepEqual(mod.readServerFacts({ host: '::1', port: 1, protocol: 'https:' }),
+    { host: '::1', port: 1, protocol: 'https:', origin: null });
+});
+
 // 「加载了」和「能用」是两件事。只写 apply 的那种形状，正是「界面里什么都没有、也没有报错」的
 // 静默失败 —— doctor 与设置页靠 stage 把这一种和「压根没加载」分开。
-check('只走到 apply 的心跳形状 = 加载了但依赖没就绪（doctor / 设置页据此报警）', () => {
+check('只走到 apply 的心跳形状 = 加载了但依赖没就绪（doctor 据此报警）', () => {
   mod.writeHeartbeat('apply');
   const beat = JSON.parse(readFileSync(mod.heartbeatPath, 'utf8'));
   assert.equal(beat.stage, 'apply');
@@ -287,7 +332,7 @@ check('client.js 路由返回 200 + JS 且内容非空', () => {
   assert.ok(text.length > 500, '客户端脚本不该是空的');
   assert.ok(text.includes('__DSH_UP_T_CLIENT__'), '必须是经典脚本 IIFE 形态');
   assert.ok(!/^\s*import\s/m.test(text), '不得含 ESM import（CSP 不允许）');
-  // 胶囊也要握手：注入行没被收集时，它是**唯一**能替渲染层说话的证人（而且它和设置页 bundle
+  // 胶囊也要握手：注入行没被收集时，它是**唯一**能替渲染层说话的证人（而且它和客户端 bundle
   // 是两条独立的投递通道，分开记才分得清「胶囊在、设置页不在」和反过来）。
   assert.ok(text.includes("'/dsh-up-t/seen'"), '胶囊必须向 /dsh-up-t/seen 握手');
   assert.ok(text.includes("via: 'capsule'"), '两条通道要靠 via 区分');
@@ -387,6 +432,49 @@ check('status.json 把磁盘上的心跳原样带出来，且写失败时显式�
 
 /** 把路由的响应体当 JSON 读。握手那一段也用得到，所以定义必须在这两段之前。 */
 const actionJson = (res) => JSON.parse(res.body.toString('utf8'));
+
+await checkAsync('背景导入只有所有者发出的显式 POST 可以调用，拒绝内网地址', async () => {
+  const route = state.routes.find(r => r.path === WALLPAPER_PATH);
+  assert.equal(route.auth, 'required');
+  const invoke = async (kind, method = 'POST', headers = { 'x-dsh-up-t': '1' }) => {
+    const body = JSON.stringify({ url: 'https://127.0.0.1/hidden?private=data' });
+    const res = makeRes();
+    await route.handler(makeReq({ method, body, headers }), res, { principal: { kind } });
+    assert.equal(res.headers['Cache-Control'], 'no-store');
+    assert.doesNotMatch(String(res.body), /127\.0|private/);
+    return res.statusCode;
+  };
+  assert.equal(await invoke('guest'), 403);
+  assert.equal(await invoke('owner', 'POST', {}), 403);
+  assert.equal(await invoke('owner', 'GET'), 405);
+  assert.equal(await invoke('owner'), 400);
+});
+
+await checkAsync('额度路由只接受所有者 GET，心跳仅记录汇总状态', async () => {
+  const route = state.routes.find(r => r.path === '/dsh-up-t/quotas.json');
+  assert.equal(route.auth, 'required');
+  const request = async (kind, method = 'GET') => {
+    const res = makeRes();
+    await route.handler({ url: route.path, method }, res, kind && { principal: { kind } });
+    return res;
+  };
+  assert.equal((await request()).statusCode, 403);
+  assert.equal((await request('guest')).statusCode, 403);
+  assert.equal((await request('owner', 'POST')).statusCode, 405);
+  ctx.get = name => name === 'llm' ? {
+    listProviders: () => [{ id: 'test-account' }], listConfigurableProviders: () => [],
+  } : undefined;
+  try {
+    const res = await request('owner');
+    assert.equal(res.statusCode, 200);
+    assert.equal(actionJson(res).providers[0].status, 'unsupported');
+    const beat = JSON.parse(readFileSync(mod.heartbeatPath, 'utf8'));
+    assert.equal(beat.quotaCheck.providers, 1);
+    assert.equal(beat.quotaCheck.errors, 0);
+    assert.equal(beat.quotaCheck.ok, true);
+    assert.doesNotMatch(JSON.stringify(beat.quotaCheck), /test-account|balances|remaining|apiKey/);
+  } finally { delete ctx.get; }
+});
 
 // ── 握手通道（/dsh-up-t/seen）──────────────────────────────────────
 //
@@ -638,422 +726,21 @@ check('两条清理路径都可调用且不抛', () => {
 });
 
 // ── ④ 客户端 bundle（lib/client.js）────────────────────────────────
-//
-// 为什么客户端半侧也要离线测：它的失败同样是**静默**的——包声明了 dsh.client 而 bundle 形态
-// 不对时，表现只是「设置里没有那一页」，既不报错也没有堆栈。
-// 这里给一个 stub 的 window.__ModuleLoader__ 抓下 factory，再自己执行并跑一遍 apply()。
-
 const CLIENT_SRC = readFileSync(path.join(PLUGIN, 'lib', 'client.js'), 'utf8');
 
-function makeReactStub() {
-  return {
-    createElement: (type, props, ...children) => ({ type, props, children }),
-    useState: (initial) => [initial, () => {}],
-    useEffect: () => {},
-  };
-}
-
-/**
- * bundle 里的 `fetch` 解析到的是 **vm 沙箱的全局**，不是宿主的 globalThis，
- * 所以要换掉它必须从沙箱里换：给它一个转发到可变引用的壳。
- */
-let clientFetch = () => Promise.reject(new Error('offline'));
-
-/**
- * bundle 里的 `console.warn` 也解析到 vm 沙箱。渲染层的告警本来就该被看见 ——
- * 但那应该在断言里被看见，而不是弄脏测试输出，所以把它收进这个数组。
- */
-let clientWarnings = [];
-
-function runClientBundle({ withLoader = true, confirm, bridge } = {}) {
-  let captured = null;
-  clientWarnings = [];
-  const win = withLoader ? { __ModuleLoader__: { load: (spec) => (captured = spec) } } : {};
-  if (confirm) win.confirm = confirm;
-  // 桌面挂件的桥（window.dshWhaleCharm）。它是主应用 preload 暴露的，不是本插件的代码，
-  // 所以测试里必须自己放进去 —— 少了它，那一行应当降级而不是崩。
-  if (bridge !== undefined) win.dshWhaleCharm = bridge;
-  const sandbox = {
-    window: win,
-    Symbol,
-    Object,
-    Array,
-    JSON,
-    Math,
-    Error,
-    setInterval: () => 0,
-    clearInterval: () => {},
-    fetch: (...args) => clientFetch(...args),
-    console: {
-      log: console.log,
-      info: () => {},
-      warn: (...args) => clientWarnings.push(args.map(String).join(' ')),
-      error: (...args) => clientWarnings.push(args.map(String).join(' ')),
-    },
-  };
-  vm.createContext(sandbox);
-  vm.runInContext(CLIENT_SRC, sandbox, { filename: 'plugins/dsh-up-t/lib/client.js' });
-  return captured;
-}
-
-const bundle = runClientBundle();
-const clientExports =
-  bundle && typeof bundle.factory === 'function'
-    ? bundle.factory((name) => {
-        if (name === 'react') return makeReactStub();
-        throw new Error(`客户端 bundle 出现了未声明的 require：${name}`);
-      })
-    : null;
-
-const clientState = { injectKeys: [], registers: [] };
-
-check('lib/client.js 是经典脚本，不含 ESM 语法', () => {
-  assert.ok(!/^\s*(import|export)\s/m.test(CLIENT_SRC), '不得含 ESM import/export（CSP 不允许）');
-  assert.ok(CLIENT_SRC.includes('__ModuleLoader__'), '必须走 ModuleLoader 协议');
+check('客户端插件仍用经典脚本注册，且不再依赖设置页槽位', () => {
+  let bundle;
+  const window = { __ModuleLoader__: { load(spec) { bundle = spec; } } };
+  vm.runInNewContext(CLIENT_SRC, { window });
+  assert.equal(bundle.id, 'dsh-up-t');
+  const client = bundle.factory();
+  assert.equal(client[Symbol.toStringTag], 'Module');
+  assert.equal(typeof client.apply, 'function');
+  assert.deepEqual(Array.from(client.inject), []);
 });
 
 check('没有 __ModuleLoader__ 时静默退出、不抛错', () => {
-  const captured = runClientBundle({ withLoader: false });
-  assert.equal(captured, null);
-});
-
-check('bundle 以 id="dsh-up-t" 注册，factory 导出 Cordis 客户端插件', () => {
-  assert.ok(bundle, '没有抓到 load() 的调用');
-  assert.equal(bundle.id, 'dsh-up-t');
-  assert.equal(typeof bundle.factory, 'function');
-  assert.ok(clientExports, 'factory 没有返回模块');
-  assert.equal(typeof clientExports.apply, 'function');
-  // 注意：vm 里造出来的数组与宿主 realm 不同源，所以只能用 Array.isArray + Array.from 比较。
-  assert.equal(Array.isArray(clientExports.inject), true);
-  assert.deepEqual(Array.from(clientExports.inject), ['slots', 'locale'], '客户端半侧必须 inject slots 与 locale');
-  assert.equal(clientExports[Symbol.toStringTag], 'Module');
-});
-
-check('apply() 向两个槽位各注册一个条目：设置页 + 桌面挂件开关', () => {
-  const ctx = {
-    effect(fn) {
-      assert.equal(typeof fn(), 'function', 'ctx.effect 必须返回 disposer');
-    },
-    get: () => undefined,
-    slots: {
-      inject(key, cb) {
-        clientState.injectKeys.push(key);
-        return cb();
-      },
-      register(entry, component) {
-        clientState.registers.push({ entry, component });
-        return () => {};
-      },
-    },
-  };
-  clientExports.apply(ctx);
-  assert.deepEqual(clientState.injectKeys, ['settings.section', 'settings.general.item']);
-  assert.equal(clientState.registers.length, 2);
-  const { entry, component } = clientState.registers[0];
-  assert.equal(entry.name, 'settings.section');
-  assert.equal(entry.id, 'dsh-up-t');
-  assert.equal(typeof entry.order, 'number');
-  assert.equal(entry.label(), 'deepseek-up-T');
-  assert.equal(typeof entry.inject, 'function');
-  assert.equal(Object.keys(entry.inject()).length, 0, 'business share 应为空对象');
-  assert.equal(typeof component, 'function');
-
-  // 第二项是桌面挂件开关：走 settings.general.item（list 槽位、replaceRisk: none），
-  // 不写 label —— 与同槽位真实注册者 dsh-client-ui-theme 一致（行自己渲染标题）。
-  const charm = clientState.registers[1];
-  assert.equal(charm.entry.name, 'settings.general.item');
-  assert.equal(charm.entry.id, 'whale-charm');
-  assert.equal(charm.entry.order, 60, '排在「外观」(10)/「字号」(11) 之后');
-  assert.equal(charm.entry.label, undefined, '通用页的条目不自带 label');
-  assert.equal(typeof charm.component, 'function');
-});
-
-check('设置页组件能渲染出 loading 态（不抛、返回元素树）', () => {
-  const { component } = clientState.registers[0];
-  const el = component();
-  assert.ok(el && typeof el === 'object', '组件必须返回元素');
-  assert.equal(el.type, 'div');
-});
-
-// ── 客户端半侧的「操作」区 ─────────────────────────────────────────
-//
-// 这一段守的是「按钮按下之后到底发了什么」。界面上的失败是沉默的：请求打歪了、
-// 或者忘了带那个自定义头，表现只是一直转圈 —— 没有任何报错。
-
-const ACTION_SPECS = [
-  { name: 'doctor', label: '体检', hint: '只读', writes: false },
-  { name: 'snapshotCreate', label: '留一份快照', hint: '会写盘', writes: true },
-];
-
-/** 可编排的 React 假件：能指定 useState 的初值，并记录 effect 与 setter 调用。 */
-function makeScriptedReact() {
-  let i = 0;
-  let states = [];
-  const setCalls = [];
-  const effects = [];
-  const React = {
-    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
-    useState(initial) {
-      const idx = i++;
-      const value = idx < states.length && states[idx] !== undefined ? states[idx] : initial;
-      return [value, (next) => setCalls.push({ idx, next })];
-    },
-    useEffect(fn) { effects.push(fn); },
-  };
-  return {
-    React,
-    setCalls,
-    effects,
-    setStates(list) { states = list; i = 0; },
-    reset() { setCalls.length = 0; effects.length = 0; },
-  };
-}
-
-/** 用给定的 React 与 window.confirm 造一份客户端实例，并取到注册的设置页组件。 */
-function makeClient({ confirm, bridge } = {}) {
-  const scripted = makeScriptedReact();
-  const b = runClientBundle({ confirm, bridge });
-  const exp = b.factory((name) => {
-    if (name === 'react') return scripted.React;
-    throw new Error(`客户端 bundle 出现了未声明的 require：${name}`);
-  });
-  const registers = [];
-  const ctx = {
-    effect: (fn) => fn(),
-    // 语言服务：renderer 侧就是这么问语言的（inject 里有 locale）。
-    // 这里给 zh-CN，好让断言能钉住中文文案本身，而不是只钉住「有字」。
-    get: (key) => (key === 'locale' ? { getLocale: () => ({ id: 'zh-CN' }) } : undefined),
-    slots: {
-      inject: (key, cb) => cb(),
-      register: (entry, component) => { registers.push({ entry, component }); return () => {}; },
-    },
-  };
-  exp.apply(ctx);
-  return {
-    scripted,
-    registers,
-    component: registers[0].component,
-    charm: registers[1] && registers[1].component,
-  };
-}
-
-/** 元素树的遍历：children 里既有元素、也有数组（h("div", …, [a, b]) 是常态）。 */
-function walk(node, visit) {
-  if (Array.isArray(node)) {
-    for (const n of node) walk(n, visit);
-    return;
-  }
-  if (!node || typeof node !== 'object') return;
-  visit(node);
-  for (const c of node.children || []) walk(c, visit);
-}
-
-/** 树里第一个「type 是函数」的节点就是操作面板。 */
-function findPanel(el) {
-  let found = null;
-  walk(el, (n) => {
-    if (!found && typeof n.type === 'function') found = n;
-  });
-  return found;
-}
-
-function collect(el, type) {
-  const out = [];
-  walk(el, (n) => {
-    if (n.type === type) out.push(n);
-  });
-  return out;
-}
-
-function withFetch(impl, fn) {
-  const previous = clientFetch;
-  clientFetch = impl;
-  try { return fn(); } finally { clientFetch = previous; }
-}
-
-const flush = () => new Promise((r) => setTimeout(r, 0));
-
-/**
- * 取到操作面板元素。注意顺序：**必须在改 states 之前**把外层组件渲染一次 ——
- * 外层组件（UpTSection）也会用 useState，共享同一个 state 队列。
- */
-function panelOf(client) {
-  const panel = findPanel(client.component());
-  assert.ok(panel, '设置页里必须有操作面板');
-  return panel;
-}
-
-// ── 握手：让渲染层自己说「我跑起来了」────────────────────────────────
-//
-// 这是「界面里出现了吗」这条链上最后一段静默区：宿主知道自己注册了那几条路由（心跳的 ready），
-// 但注入行有没有被收集、bundle 有没有在渲染层真的执行，宿主无从得知 —— 而且两种失败都不报错。
-// 所以让渲染层自己 POST 一句。它必须**恰好报一次**，也必须**报不出去时不影响界面**。
-await checkAsync('客户端 bundle：apply 时先握一次手（证明渲染层真的加载了这个 bundle）', async () => {
-  const calls = [];
-  const client = withFetch((url, opts) => {
-    calls.push({ url, opts });
-    return Promise.resolve({ ok: true });
-  }, () => makeClient());
-  assert.equal(calls.length, 1, 'apply() 必须恰好握一次手');
-  assert.equal(calls[0].url, '/dsh-up-t/seen');
-  assert.equal(calls[0].opts.method, 'POST');
-  assert.equal(calls[0].opts.headers['x-dsh-up-t'], '1', '缺这个头宿主会 403');
-  assert.deepEqual(JSON.parse(calls[0].opts.body), { via: 'bundle' }, '两条投递通道必须可区分');
-  assert.ok(client.component, '握手是证据不是功能：它出了任何事，设置页都必须照常注册');
-  await flush();
-});
-
-await checkAsync('客户端 bundle：握手失败（比如宿主还没重启、路由不存在）绝不炸掉界面', async () => {
-  const client = withFetch(() => Promise.reject(new Error('404')), () => makeClient());
-  await flush();
-  assert.ok(client.component, '旧宿主上没有 /dsh-up-t/seen：必须静默失败，界面照旧');
-});
-
-await checkAsync('操作面板：按钮来自宿主给的清单，而不是前端硬编码', async () => {
-  const client = makeClient();
-  const panel = panelOf(client);
-  client.scripted.reset();
-  client.scripted.setStates([{ phase: 'ready', specs: ACTION_SPECS, error: null }, '', null]);
-  const tree = panel.type(panel.props);
-  const buttons = collect(tree, 'button');
-  assert.deepEqual(buttons.map((b) => b.children[0]), ['体检', '留一份快照 ⚠'], '⚠ 必须只出现在会写盘的操作上');
-  assert.ok(CLIENT_SRC.includes('/dsh-up-t/action'), '面板必须打真实的操作路由');
-  assert.ok(!/label:\s*"体检"/.test(CLIENT_SRC), '清单必须在宿主侧，不得在前端复制一份');
-});
-
-await checkAsync('操作面板：点只读按钮 → POST 到操作路由并带上自定义头与备注', async () => {
-  const client = makeClient();
-  const panel = panelOf(client);
-  client.scripted.setStates([{ phase: 'ready', specs: ACTION_SPECS, error: null }, '我的备注', null]);
-  const tree = panel.type(panel.props);
-  const button = collect(tree, 'button')[0];
-  const calls = [];
-  withFetch((url, opts) => {
-    calls.push({ url, opts });
-    return Promise.resolve({ status: 200, text: () => Promise.resolve(JSON.stringify({ ok: true, code: 0 })) });
-  }, () => button.props.onClick());
-  await flush();
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, '/dsh-up-t/action');
-  assert.equal(calls[0].opts.method, 'POST');
-  assert.equal(calls[0].opts.headers['x-dsh-up-t'], '1', '缺了这个头宿主会直接 403');
-  assert.deepEqual(JSON.parse(calls[0].opts.body), { action: 'doctor', message: '我的备注' });
-});
-
-await checkAsync('操作面板：会写盘的操作要先问；答「不」就一个请求都不发', async () => {
-  let asked = 0;
-  const client = makeClient({ confirm: () => { asked += 1; return false; } });
-  const panel = panelOf(client);
-  client.scripted.setStates([{ phase: 'ready', specs: ACTION_SPECS, error: null }, '', null]);
-  const writeBtn = collect(panel.type(panel.props), 'button')[1];
-  let calls = 0;
-  withFetch(() => { calls += 1; return Promise.resolve({ status: 200, text: () => Promise.resolve('{}') }); },
-    () => writeBtn.props.onClick());
-  await flush();
-  assert.equal(asked, 1, '写盘操作必须先确认');
-  assert.equal(calls, 0, '用户答「不」时不得发出任何请求');
-
-  // 答「是」才发，且发的是那个会写盘的 action。
-  let asked2 = 0;
-  const c2 = makeClient({ confirm: () => { asked2 += 1; return true; } });
-  const panel2 = panelOf(c2);
-  c2.scripted.setStates([{ phase: 'ready', specs: ACTION_SPECS, error: null }, '', null]);
-  const writeBtn2 = collect(panel2.type(panel2.props), 'button')[1];
-  const calls2 = [];
-  withFetch((url, opts) => {
-    calls2.push({ url, opts });
-    return Promise.resolve({ status: 200, text: () => Promise.resolve('{"ok":true}') });
-  }, () => writeBtn2.props.onClick());
-  await flush();
-  assert.equal(asked2, 1);
-  assert.equal(calls2.length, 1);
-  assert.equal(JSON.parse(calls2[0].opts.body).action, 'snapshotCreate');
-});
-
-await checkAsync('操作面板：宿主半侧还没重启（404）时降级成一句「重启后可用」', async () => {
-  const client = makeClient();
-  const panel = panelOf(client);
-  client.scripted.reset();
-  client.scripted.setStates([{ phase: 'loading', specs: [], error: null }, '', null]);
-  panel.type(panel.props);
-  assert.equal(client.scripted.effects.length, 1, '面板挂载时必须自己去取一次清单');
-  withFetch(() => Promise.resolve({ ok: false, status: 404, json: () => Promise.reject(new Error('not json')) }),
-    () => client.scripted.effects[0]());
-  await flush(); await flush();
-  const missing = client.scripted.setCalls.find((c) => c.next && c.next.phase === 'missing');
-  assert.ok(missing, '取不到清单时必须落到 missing 态，而不是一直转圈');
-  client.scripted.setStates([missing.next, '', null]);
-  const text = JSON.stringify(panel.type(panel.props));
-  assert.match(text, /重启 Harness/);
-});
-
-check('设置页：把心跳走到哪一步也显示出来（「加载了」≠「能用」）', () => {
-  const render = (heartbeat) => {
-    const client = makeClient();
-    client.component(); // 先渲染一次让 useState 队列就位（外层自己的 state 在 idx 0）
-    client.scripted.setStates([{
-      phase: 'ready',
-      data: {
-        plugin: { name: 'dsh-up-t', version: '0.1.0' },
-        install: {},
-        time: 't',
-        heartbeat,
-      },
-    }]);
-    return JSON.stringify(client.component());
-  };
-  assert.match(render({ stage: 'ready', pid: 1, routes: ['a', 'b', 'c'] }), /服务已就绪（路由 3 条）/);
-  // 这一种正是「界面里什么都没有、也没有报错」：必须自己说出它卡在哪一步，
-  // 否则人只会看到一片空白，然后去猜是不是自己没重启。
-  assert.match(render({ stage: 'apply', pid: 1 }), /只走到 apply/);
-  assert.match(render(null), /还没有心跳/);
-});
-
-check('设置页：证据不足时不许说「已被改造」，也不许假装「依据：大小比较」', () => {
-  const render = (data) => {
-    const client = makeClient();
-    client.component();
-    client.scripted.setStates([{ phase: 'ready', data, error: null }]);
-    return JSON.stringify(client.component());
-  };
-  const base = { ok: true, plugin: { name: 'dsh-up-t', version: '0.1.0' }, time: 't', heartbeat: null };
-  // 1) 拿不到大小（宿主这次没读到，或原版备份不在）：必须落「无法判断」，
-  //    而且必须说清是哪种拿不到 —— 这正是运行中实例里 asarBytes: 0 踩出来的坑。
-  const unavailable = render({
-    ...base,
-    install: { dir: 'D:\\apps\\harness', version: '44.0.0', asarBytes: null, backupBytes: 121348951, sameSizeAsBackup: null, judgedBy: 'unavailable' },
-  });
-  assert.match(unavailable, /无法判断/);
-  assert.ok(!unavailable.includes('已被改造'), '证据不足时不许下「已被改造」这种结论');
-  assert.ok(!unavailable.includes('大小比较'), 'judgedBy 已降级，不许再说依据是大小比较');
-  // 2) 三条事实都在（同一个大小、不同的大小、拿不到）：
-  assert.match(render({ ...base, install: { dir: 'd', version: 'v', asarBytes: 10, backupBytes: 10, sameSizeAsBackup: true, judgedBy: 'size' } }), /未改造/);
-  assert.match(render({ ...base, install: { dir: 'd', version: 'v', asarBytes: 11, backupBytes: 10, sameSizeAsBackup: false, judgedBy: 'size' } }), /已被改造/);
-  // 3) 读不到安装目录时，「为什么」必须一起显示；否则人只能猜。
-  const none = render({ ...base, install: null, installRejected: [{ dir: 'D:\\apps\\harness', asar: 'D:\\apps\\harness\\resources\\app.asar', why: '0 字节' }] });
-  assert.match(none, /读不到安装目录信息/);
-  assert.match(none, /0 字节/);
-  // 4) 能拿到 status.json 却读不到心跳字段 ⇒ 这是「这一版宿主还没写心跳」，不是「插件没被加载」。
-  assert.match(render(base), /没有心跳字段/);
-  assert.match(render({ ...base, ok: false }), /还没有心跳/, '拿不到 status.json 时才是「插件没被加载」');
-  // 5) 暂存产物那一行：待落盘要写清「该做什么」，拿不到要说「没拿到」。这一行存在的全部理由，
-  //    是让「我改的东西还没生效」变成看得见的事 —— 所以这里连命令一起钉。
-  const pending = render({
-    ...base,
-    staged: { root: 'r', file: 'f', bytes: 121422676, mtimeMs: 200, installedBytes: 121421984, installedMtimeMs: 100, deltaBytes: 692, status: 'pending', why: '暂存包比在用安装包新' },
-  });
-  assert.match(pending, /待落盘/);
-  assert.match(pending, /比在用安装包大 692 B/);
-  assert.match(pending, /install\.mjs --yes/, '说了「待落盘」就必须说清怎么落盘');
-  const behind = render({
-    ...base,
-    staged: { root: 'r', file: 'f', bytes: 121300000, mtimeMs: 1, installedBytes: 121421984, installedMtimeMs: 100, deltaBytes: -121984, status: 'behind', why: '暂存包比在用安装包旧' },
-  });
-  assert.match(behind, /别拿它落盘/);
-  assert.ok(!behind.includes('待落盘'), '「更旧」不是「待落盘」—— 说反了会把人引去落一个错的包');
-  assert.match(render({ ...base, staged: { status: 'unavailable', why: '没拿到在用安装包的大小，无法与暂存包比较' } }), /没拿到在用安装包的大小/);
-  // 旧宿主（status.json 里根本没有 staged 字段）也必须给出人话，而不是 undefined
-  assert.match(render(base), /没拿到（宿主那一版还没有这个字段）/);
+  vm.runInNewContext(CLIENT_SRC, { window: {} });
 });
 
 check('findInstall：0 字节的 app.asar 是「拿不到」，不是「大小不同」——必须被否掉并记下理由', () => {
@@ -1107,189 +794,6 @@ check('findInstall：0 字节的 app.asar 是「拿不到」，不是「大小�
   }
 });
 
-// ── 桌面挂件开关（settings.general.item）────────────────────────────
-//
-// 这一段守的是一整条**静默链**：出货的 Harness 有挂件窗口、有 IPC、有 window.dshWhaleCharm，
-// 却没有任何地方调用它 —— 于是 whale-charm.json 永远是 enabled:false，挂件永不出现、不报错。
-// 开关接上之后，最该被钉住的又是它的降级：桥不在（网页版/普通浏览器）、平台没有 handler
-// （调用被拒）都必须说清楚，而不是给一个点上去没反应的开关。
-
-const CHARM_ZH = clientExports.__charmCopy('zh-CN');
-const CHARM_EN = clientExports.__charmCopy('en');
-
-check('挂件开关：中英文案都在，语言按 zh 前缀切', () => {
-  assert.equal(CHARM_ZH.title, '桌面鲸鱼挂件');
-  assert.equal(CHARM_EN.title, 'Desktop whale charm');
-  assert.match(CHARM_ZH.unavailable, /桌面版/);
-  assert.match(CHARM_EN.unavailable, /desktop/);
-});
-
-check('挂件开关：桥不在时禁用 + 说明原因（不许给一个点了没反应的开关）', () => {
-  const el = clientExports.__charmView({
-    copy: CHARM_ZH,
-    available: false,
-    enabled: false,
-    why: null,
-    onToggle: () => { throw new Error('禁用的开关不该被调用'); },
-  });
-  assert.equal(el.props['data-dsh-up-t'], 'charm');
-  const buttons = collect(el, 'button');
-  assert.equal(buttons.length, 1);
-  assert.equal(buttons[0].props.role, 'switch');
-  assert.equal(buttons[0].props.disabled, true);
-  assert.equal(buttons[0].props['aria-checked'], false);
-  assert.equal(buttons[0].props['data-available'], 'false');
-  assert.match(JSON.stringify(el), /桌面版/);
-});
-
-check('挂件开关：可用时是可点的开关，状态由 data-on / aria-checked 表达', () => {
-  const on = clientExports.__charmView({ copy: CHARM_ZH, available: true, enabled: true, onToggle: () => {} });
-  const off = clientExports.__charmView({ copy: CHARM_ZH, available: true, enabled: false, onToggle: () => {} });
-  const bOn = collect(on, 'button')[0];
-  const bOff = collect(off, 'button')[0];
-  assert.equal(bOn.props['aria-checked'], true);
-  assert.equal(bOn.props['data-on'], 'true');
-  assert.equal(bOn.props.disabled, false);
-  assert.equal(bOff.props['aria-checked'], false);
-  assert.equal(bOff.props['data-on'], 'false');
-  assert.match(JSON.stringify(on), /已开启/);
-  assert.match(JSON.stringify(off), /已关闭/);
-});
-
-check('挂件开关：失败时说失败（仍可再点），正在切换时不可连点', () => {
-  let clicks = 0;
-  const failed = clientExports.__charmView({
-    copy: CHARM_ZH,
-    available: true,
-    enabled: false,
-    failed: true,
-    onToggle: () => { clicks += 1; },
-  });
-  assert.match(JSON.stringify(failed), /切换失败/);
-  const b = collect(failed, 'button')[0];
-  assert.equal(b.props.disabled, false, '失败之后必须还能再试一次');
-  b.props.onClick({});
-  assert.equal(clicks, 1);
-
-  const busy = clientExports.__charmView({
-    copy: CHARM_ZH,
-    available: true,
-    enabled: false,
-    busy: true,
-    onToggle: () => { throw new Error('正在切换时不该再发一次请求'); },
-  });
-  const bb = collect(busy, 'button')[0];
-  assert.equal(bb.props.disabled, true);
-  bb.props.onClick({});
-});
-
-await checkAsync('挂件开关：挂载时读一次状态，并把布尔状态收进来；卸载时撤掉监听', async () => {
-  const seen = { state: 0, listeners: [], off: false };
-  const bridge = {
-    state: () => { seen.state += 1; return Promise.resolve(false); },
-    set: () => Promise.resolve(true),
-    onChange: (fn) => { seen.listeners.push(fn); return () => { seen.off = true; }; },
-  };
-  const client = makeClient({ bridge });
-  assert.ok(client.charm, '必须注册了挂件那一项');
-  const loading = client.charm();
-  assert.match(JSON.stringify(loading), /正在读取/, '还没读到状态时要说「正在读取」');
-  assert.equal(client.scripted.effects.length, 1, '挂载时必须自己去读一次状态');
-  const off = client.scripted.effects[0]();
-  assert.equal(typeof off, 'function', 'effect 必须返回清理函数');
-  await flush();
-  assert.equal(seen.state, 1);
-  const ready = client.scripted.setCalls.find((c) => c.next && c.next.phase === 'ready');
-  assert.ok(ready, '读到状态后必须落到 ready 态');
-  assert.equal(ready.next.enabled, false);
-  off();
-  assert.equal(seen.off, true, '卸载时不许把监听留在桥里');
-});
-
-await checkAsync('挂件开关：onChange 只认布尔值 —— "replay" 是挂件菜单的请求，不是状态', async () => {
-  const listeners = [];
-  const bridge = {
-    state: () => Promise.resolve(false),
-    set: () => Promise.resolve(true),
-    onChange: (fn) => { listeners.push(fn); return () => {}; },
-  };
-  const client = makeClient({ bridge });
-  client.charm();
-  client.scripted.effects[0]();
-  await flush();
-  client.scripted.reset();
-  assert.equal(listeners.length, 1, '必须订阅一次变化');
-  // 挂件菜单的「Replay animation」走的正是这条通道。把字符串当状态，
-  // 会让开关在挂件其实开着的时候显示成关 —— 这种错不会报错，只会骗人。
-  listeners[0]('replay');
-  assert.equal(client.scripted.setCalls.length, 0, '字符串不是状态，绝不能翻转开关');
-  listeners[0](true);
-  assert.equal(client.scripted.setCalls.length, 1);
-  assert.equal(client.scripted.setCalls[0].next.enabled, true);
-  assert.equal(client.scripted.setCalls[0].next.why, null);
-});
-
-await checkAsync('挂件开关：点一下 → 调桥的 set，并用桥的返回值落定（不是自己猜）', async () => {
-  const seen = { set: [] };
-  const bridge = {
-    state: () => Promise.resolve(false),
-    set: (value) => { seen.set.push(value); return Promise.resolve(value); },
-    onChange: () => () => {},
-  };
-  const client = makeClient({ bridge });
-  client.charm();
-  client.scripted.setStates([{ phase: 'ready', enabled: false, why: null, failed: false, busy: false }]);
-  const el = client.charm();
-  assert.equal(typeof el.type, 'function', 'ready 态渲染的是纯展示组件');
-  assert.equal(typeof el.props.onToggle, 'function');
-  client.scripted.reset();
-  el.props.onToggle();
-  assert.deepEqual(seen.set, [true], '关 → 开');
-  assert.ok(client.scripted.setCalls.some((c) => c.next && c.next.busy === true), '等待期间要标 busy，免得人连点');
-  await flush();
-  const done = client.scripted.setCalls[client.scripted.setCalls.length - 1];
-  assert.equal(done.next.enabled, true);
-  assert.equal(done.next.busy, false);
-});
-
-await checkAsync('挂件开关：桥在但调用被拒（非 Windows 平台没有 handler）→ 按「用不了」并带上原因', async () => {
-  const bridge = {
-    state: () => Promise.reject(new Error('No handler registered for dsh-desktop:charm-state')),
-    set: () => Promise.resolve(true),
-    onChange: () => () => {},
-  };
-  const client = makeClient({ bridge });
-  client.charm();
-  client.scripted.effects[0]();
-  await flush(); await flush();
-  const call = client.scripted.setCalls.find((c) => c.next && c.next.phase === 'unavailable');
-  assert.ok(call, '被拒也是「用不了」，不能一直停在「正在读取」');
-  assert.match(call.next.why, /No handler registered/);
-});
-
-await checkAsync('挂件开关：切换失败时不许把开关悄悄翻过去', async () => {
-  const bridge = {
-    state: () => Promise.resolve(false),
-    set: () => Promise.reject(new Error('boom')),
-    onChange: () => () => {},
-  };
-  const client = makeClient({ bridge });
-  client.charm();
-  client.scripted.setStates([{ phase: 'ready', enabled: false, why: null, failed: false, busy: false }]);
-  const el = client.charm();
-  client.scripted.reset();
-  el.props.onToggle();
-  await flush();
-  const done = client.scripted.setCalls[client.scripted.setCalls.length - 1];
-  assert.equal(done.next.failed, true);
-  assert.equal(done.next.enabled, false, '失败时开关必须回到原来的位置');
-  assert.equal(done.next.busy, false);
-  // 界面上只写一句「切换失败，请看控制台」——所以控制台里必须有东西可看。
-  assert.ok(
-    clientWarnings.some((w) => /切换桌面挂件失败/.test(w) && /boom/.test(w)),
-    `切换失败必须留下可查的告警，实际：${JSON.stringify(clientWarnings)}`,
-  );
-});
 
 check('package.json 声明了 dsh.client.platform=web 且导出 ./client', () => {
   const pkg = JSON.parse(readFileSync(path.join(PLUGIN, 'package.json'), 'utf8'));

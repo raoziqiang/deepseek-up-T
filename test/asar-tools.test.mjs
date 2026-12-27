@@ -21,6 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { P, TOOLS, harnessRunning } from '../vendor/lib/harness.mjs';
+import { readAsarEntry, readAsarHeader } from '../src/asar.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, '..');
@@ -47,7 +48,7 @@ const run = (script, args) => spawnSync(process.execPath, [script, ...args], {
 });
 
 // ── ① 独立造一个合成归档 ───────────────────────────────────────────────────
-// 格式（由 asar 头布局决定，见 write.mjs 注释）：
+// 旧工具生成的无填充格式：
 //   u32@0 = 4（pickle 标记）  u32@4 = 8 + jsonLen  u32@8 = jsonLen + 4  u32@12 = jsonLen
 //   json @16，数据区 @16 + jsonLen；每个条目的 offset 4 字节对齐。
 function buildArchive(entries) {
@@ -99,6 +100,52 @@ check('合成归档的头部布局（自洽性检查，不依赖被测工具）'
   const json = JSON.parse(buf.subarray(16, 16 + buf.readUInt32LE(12)).toString('utf8'));
   eq(Object.keys(json.files).sort(), ['lib', 'package.json'], '顶层');
   eq(json.files.lib.files.deep.files['beta.js'].size, Buffer.byteLength('module.exports = { beta: 1 };\n'), 'beta 尺寸');
+});
+
+check('Pickle：读出 0–3 字节填充的归档，旧格式重写后也按 4 字节对齐', () => {
+  const aligned = path.join(sandbox, 'aligned.asar');
+  const output = path.join(sandbox, 'rewritten.asar');
+  const extracted = path.join(sandbox, 'extracted');
+  const seen = new Set();
+  for (let i = 0; i < 4; i += 1) {
+    const name = '例' + 'x'.repeat(i);
+    const payload = Buffer.from('原有内容');
+    const json = Buffer.from(JSON.stringify({ files: { [name]: { size: payload.length, offset: '0' } } }));
+    const length = Math.ceil(json.length / 4) * 4;
+    const head = Buffer.alloc(16 + length);
+    head.writeUInt32LE(4, 0);
+    head.writeUInt32LE(length + 8, 4);
+    head.writeUInt32LE(length + 4, 8);
+    head.writeUInt32LE(json.length, 12);
+    json.copy(head, 16);
+    fs.writeFileSync(aligned, Buffer.concat([head, payload]));
+    seen.add(length - json.length);
+    assert(readAsarEntry(aligned, name).equals(payload), '读取偏移错误');
+    const listed = run(TOOLS.list, ['--archive', aligned, '--get', name, extracted]);
+    eq(listed.status, 0, listed.stderr);
+    assert(fs.readFileSync(extracted).equals(payload), 'list 抽取偏移错误');
+    const written = run(TOOLS.write, [aligned, '--set', ENTRY_A, PAYLOAD, '--out', output]);
+    eq(written.status, 0, written.stderr);
+    const bytes = fs.readFileSync(output);
+    const start = 8 + bytes.readUInt32LE(4);
+    const end = 16 + bytes.readUInt32LE(12);
+    eq(start, Math.ceil(end / 4) * 4, '新头需按 4 字节对齐');
+    assert(bytes.subarray(end, start).every((b) => b === 0), '填充必须为零');
+    assert(bytes.subarray(start, start + payload.length).equals(payload), '重写错位');
+    const updated = readAsarHeader(output).header.files.lib.files['alpha.js'];
+    eq(updated.integrity.hash, sha(PAYLOAD), '替换内容的完整性摘要');
+    eq(updated.integrity.blocks, [sha(PAYLOAD)], '单块摘要');
+    const verified = run(TOOLS.verify, [aligned, output, '--expect', '1', '--json']);
+    eq(verified.status, 0, verified.stderr || verified.stdout);
+    if (length > json.length) {
+      head[head.length - 1] = 1;
+      fs.writeFileSync(aligned, head);
+      let reason = '';
+      try { readAsarHeader(aligned); } catch (error) { reason = error.message; }
+      assert(reason.includes('填充'), '非零填充不能被当成合法数据');
+    }
+  }
+  eq(seen.size, 4, '四种对齐情况都要测到');
 });
 
 // ── list.mjs ──────────────────────────────────────────────────────────────

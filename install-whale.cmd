@@ -115,26 +115,24 @@ if "%RC%"=="0" (
 goto :done
 
 :guarded
-rem --- guard: app.asar is memory-mapped while Harness runs ---------------
-tasklist /FI "IMAGENAME eq DeepSeek Harness.exe" /NH /FO CSV 2>nul | find /I "DeepSeek Harness.exe" >nul
-if not errorlevel 1 (
-  echo [STOP] DeepSeek Harness is still running.
-  echo.
-  echo   Quit it COMPLETELY first: right-click the tray icon -^> Quit.
-  echo   Closing the window is NOT enough - it keeps running in the tray.
-  echo.
-  echo   Then run this script again.
-  if "%MODE%"=="rollback" (
-    echo   Want to check the backup without quitting?  run:  install-whale.cmd /rollback /dry
-  ) else (
-    echo   Want to check the artifact without quitting?  run:  install-whale.cmd /dry
-  )
-  set "RC=2"
-  goto :done
-)
+rem --- the "Harness must be stopped" guard lives in install.mjs ----------
+rem
+rem It used to be duplicated here as:
+rem     tasklist /FI "IMAGENAME eq DeepSeek Harness.exe" | find /I "..." >nul
+rem     if not errorlevel 1 ( ... set "RC=2" )
+rem and that copy FAILED OPEN. `find` is resolved from PATH, and a dev box with Git
+rem for Windows installed resolves it to C:\Program Files\Git\usr\bin\find.exe (the
+rem Unix find), which cannot take /I - it errors, errorlevel is non-zero, so
+rem `if not errorlevel 1` is false and the whole guard was skipped. A guard that
+rem fails open is worse than no guard: it reads as protection that is not there.
+rem
+rem install.mjs calls assertHarnessStopped() before it touches anything (and again
+rem on the rollback path). That one runs in Node, lists the processes itself, has
+rem tests, and cannot be shadowed by PATH. So there is exactly one guard now, and
+rem it exits 1 - see tracks/T1-appearance/README.md for the exit code contract.
 
 if "%MODE%"=="rollback" goto :realRollback
-echo Harness is not running. Installing ...
+echo Installing ^(install.mjs refuses if Harness is still running^) ...
 echo.
 node "vendor\whale\install.mjs" --yes
 set "RC=%ERRORLEVEL%"
@@ -148,13 +146,17 @@ if "%RC%"=="0" (
 ) else (
   echo [FAIL] exit code %RC%  -  see the output above.
   echo.
+  echo   Still running? Quit it COMPLETELY: right-click the tray icon -^> Quit.
+  echo   Closing the window is NOT enough - it keeps running in the tray.
+  echo   Want to check the artifact without quitting?  run:  install-whale.cmd /dry
+  echo.
   echo   Rollback: install-whale.cmd /rollback
   echo   ^(or: node vendor\whale\install.mjs --rollback^)
 )
 goto :done
 
 :realRollback
-echo Harness is not running. Restoring from the backup ...
+echo Restoring from the backup ^(install.mjs refuses if Harness is still running^) ...
 echo.
 node "vendor\whale\install.mjs" --rollback
 set "RC=%ERRORLEVEL%"
@@ -170,6 +172,9 @@ if "%RC%"=="0" (
   echo         quit Harness, then run  install-whale.cmd
 ) else (
   echo [FAIL] exit code %RC%  -  see the output above.
+  echo.
+  echo   Still running? Quit it COMPLETELY: right-click the tray icon -^> Quit.
+  echo   Want to check the backup without quitting?  run:  install-whale.cmd /rollback /dry
   echo.
   echo   Nothing was changed if the message says the backup is missing.
   echo   The backup must exist:  resources\app.asar.whale-backup

@@ -1,53 +1,31 @@
 # patches/T1-whale-splash.yml
 #
-# T1（外观与体验）的第一次 L3 改造声明。
-# 状态：2026-11-02 启动动画推倒重来 —— 星海鲸鱼换成科幻 × 赛博朋克的 cyber splash
-#   （lib/welcome/cyber-splash.js）。仅在源码中，尚未构建、尚未落盘。
-#   whale-animation.js 仍随包：桌面挂件（pendant.html）靠它的 drawWhale 画鲸鱼。
-# 2026-11-03：去掉「视觉模型自动路由」（session-controller 补丁）—— 项目只做开机动画 / 余额 / 宠物，
-#   它每次升级都可能对不上锚点、拖住整个构建。patcher 文件仍在 vendor/whale/，要恢复把条目加回来（14 → 15）。
-#
-# 素材分两类（这一点决定了「一份全新 clone 能不能构建」）：
-#   · **本项目手写的素材**在 `vendor/whale/materials/`（welcome/pendant 两页、动画模块源、挂件 preload），
-#     已入库 —— 它们是手写的，丢了就重新写吧。
-#   · **`action: patch` 的原版素材**（下面两条 `../../.probe/*`）是**从原版归档抽出来的上游原文**，
-#     不入库（体积大、且属于安装包内容）：它们可以从任何一份原版 app.asar 原样重抽
-#     （`node vendor/asar/list.mjs --get <归档内路径> <目标>`），而且构建时会逐字节校验
-#     它们与 `--from` 归档是否一致 —— 不一致就报错（见 build.mjs 里那句「原版素材与归档不一致」）。
-#     注意：落盘后**别从已改造的安装包里重抽**（那里面躺着的是打过补丁的代码）——
-#     无升级时从 app.asar.whale-backup 抽，真实升级后才从新安装包抽。
-#
+# 保留 L3 手动回放和挂件 IPC。欢迎页保持原样，开场由 L1 插件负责。
 # 执行器：vendor/whale/build.mjs（构建）+ vendor/whale/install.mjs（落盘/回滚）
 # 两者都从这个文件读 verify.expect_diff_entries 与 target.entries，
 # 声明与实际差异不一致就报错退出（见 vendor/lib/harness.mjs 的 readPatchDecl）。
 
 id: T1-whale-splash
-name: 启动窗口 cyber 动画 + 桌面挂件
+name: 旧动画手动回放与挂件接口
 track: T1
 
 target:
   archive: resources/app.asar
   entries:
-    # ── 改动的既有条目（3 个）──
-    - path: renderer/welcome.html
-      action: replace              # 换成带 cyber splash 画布的版本
-      source: ../vendor/whale/materials/renderer/welcome.html
+    # ── 改动的既有条目（2 个）──
     - path: lib/main.js
       action: patch                # 锚点替换：挂件窗口的创建与生命周期
-      source: ../../.probe/main.js
+      source: archive
       patcher: vendor/whale/patch-main.mjs
     - path: lib/preload-app.cjs
       action: patch                # 锚点替换：挂件的 IPC 桥
-      source: ../../.probe/preload-app.cjs
+      source: archive
       patcher: vendor/whale/patch-preload.mjs
 
-    # ── 新增条目（11 个）──
+    # ── 新增条目（10 个）──
     - path: renderer/whale.css
       action: insert
       source: ../vendor/whale/materials/renderer/whale.css
-    - path: renderer/whale-splash.js
-      action: insert
-      source: ../vendor/whale/materials/renderer/whale-splash.js
     - path: renderer/replay.html
       action: insert
       source: ../vendor/whale/materials/renderer/replay.html   # 挂件菜单「Replay animation」用的短命窗口
@@ -78,11 +56,10 @@ target:
       source: ../vendor/whale/materials/whale-3d.png             # 原始透明星光鲸鱼；挂件纹理 + cyber splash 的全息鲸鱼
 
 verify:
-  expect_diff_entries: 14
+  expect_diff_entries: 12
   syntax_check:
     - lib/welcome/cyber-splash.js
     - lib/welcome/whale-animation.js
-    - renderer/whale-splash.js
     - renderer/replay.js
     - renderer/pendant.js
     - lib/main.js
@@ -93,12 +70,5 @@ rollback:
   - node vendor/whale/install.mjs --rollback
 
 notes: |
-  为什么改：启动界面只有静态 logo，没有品牌感；用户希望有一个可拖拽的桌面挂件。
-
-  已知限制：
-  1. Harness 升级会整体覆盖 app.asar，本次改造需要重新落盘（见 T5 的升级检测待办）。
-  2. 启动窗口有严格 CSP，动画模块必须打成经典脚本，不能用 ESM。
-  3. 启动动画（2026-11-02 重做）：Canvas 2D、约 3.6 s、点击/按键跳到收尾，收尾像 CRT 关机一样
-     收成一条线露出欢迎界面，然后画布从 DOM 移除。全息鲸鱼用随包的 whale-3d.png（source-atop 着色，
-     不读回像素，file:// 也能画）；图片加载失败时退成线框核心，不影响其余画面。
-     旧版欢迎窗口里的可拖动小鲸鱼已去掉 —— 鲸鱼只在桌面挂件里常驻。
+  手动回放使用独立的 replay.html。挂件需要用户主动打开，启动时不恢复旧偏好。
+  Harness 升级会覆盖 app.asar，重新构建前应核对原版归档。

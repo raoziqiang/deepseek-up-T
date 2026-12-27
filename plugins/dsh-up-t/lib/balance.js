@@ -119,6 +119,7 @@ export async function fetchBalance(key, { fetchImpl = globalThis.fetch, timeoutM
   try {
     res = await fetchImpl(BALANCE_URL, {
       method: 'GET',
+      redirect: 'error',
       headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
       signal: ctrl?.signal,
     });

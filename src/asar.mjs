@@ -2,18 +2,23 @@
 //
 // asar 文件头部布局（已在本机实测确认）：
 //   offset 0  uint32 = 4
-//   offset 4  uint32 = pickleSize (= jsonLen + 8)
-//   offset 8  uint32 = payloadSize (= jsonLen + 4)
+//   offset 4  uint32 = pickleSize (= jsonLen + 8 + padding)
+//   offset 8  uint32 = payloadSize (= pickleSize - 4)
 //   offset 12 uint32 = jsonLen
 //   offset 16          JSON 头（UTF-8），形如 {"files":{...}}
-// 实测值：pickleSize=3392056，jsonLen=3392048，16+3392048 = 文件头长度。
+// Electron Pickle 在字符串后补 0 到 4 字节边界。旧版改造工具还生成过无填充的头。
 
 import fs from 'node:fs';
 import path from 'node:path';
 
 const JSON_START = 16;
 
-export function readAsarHeader(asarPath) {
+export function asarPadding(jsonLen) {
+  return (4 - jsonLen % 4) % 4;
+}
+
+/** 成功时由调用方关闭 fd。头和数据共用同一文件句柄。 */
+export function openAsar(asarPath) {
   const fd = fs.openSync(asarPath, 'r');
   try {
     const head = Buffer.alloc(JSON_START);
@@ -21,28 +26,42 @@ export function readAsarHeader(asarPath) {
     if (got < JSON_START) throw new Error('asar 头部不足 16 字节，文件可能被截断');
 
     const pickleSize = head.readUInt32LE(4);
+    const payloadSize = head.readUInt32LE(8);
     const jsonLen = head.readUInt32LE(12);
+    const padding = pickleSize - jsonLen - 8;
 
-    if (pickleSize !== jsonLen + 8) {
+    if (head.readUInt32LE(0) !== 4 || payloadSize !== pickleSize - 4
+        || (padding !== 0 && padding !== asarPadding(jsonLen))) {
       throw new Error(
-        `asar 头部布局与预期不符：pickleSize=${pickleSize} jsonLen=${jsonLen}（期望 pickleSize === jsonLen + 8）`,
+        `asar 头部布局与预期不符：pickleSize=${pickleSize} payloadSize=${payloadSize} jsonLen=${jsonLen}`,
       );
     }
     if (jsonLen <= 0 || jsonLen > 512 * 1024 * 1024) {
       throw new Error(`asar 头部长度异常：${jsonLen}`);
     }
 
-    const buf = Buffer.alloc(jsonLen);
+    const dataOffset = asarDataStart(pickleSize);
+    if (dataOffset > fs.fstatSync(fd).size) throw new Error('asar 头部被截断');
+    const buf = Buffer.alloc(jsonLen + padding);
     let off = 0;
-    while (off < jsonLen) {
-      const r = fs.readSync(fd, buf, off, jsonLen - off, JSON_START + off);
+    while (off < buf.length) {
+      const r = fs.readSync(fd, buf, off, buf.length - off, JSON_START + off);
       if (r <= 0) throw new Error('asar 头部读取中断');
       off += r;
     }
-    return { header: JSON.parse(buf.toString('utf8')), jsonLen, pickleSize };
-  } finally {
+    if (buf.subarray(jsonLen).some((byte) => byte !== 0)) throw new Error('asar 头部填充异常');
+    const header = JSON.parse(buf.toString('utf8', 0, jsonLen));
+    return { fd, header, jsonLen, pickleSize, dataOffset };
+  } catch (error) {
     fs.closeSync(fd);
+    throw error;
   }
+}
+
+export function readAsarHeader(asarPath) {
+  const { fd, header, jsonLen, pickleSize } = openAsar(asarPath);
+  fs.closeSync(fd);
+  return { header, jsonLen, pickleSize };
 }
 
 /**
@@ -123,9 +142,25 @@ export function listAsarPaths(header) {
   return [...walkAsar(header)].map((e) => e.path.replace(/^\//, '')).sort();
 }
 
-/** 文件数据区的起点：16 字节头 + JSON 头（等价于 8 + pickleSize）。 */
+/** 文件数据区的起点包含 Pickle 填充。 */
 export function asarDataStart(pickleSize) {
   return 8 + pickleSize;
+}
+
+export function readPackedEntry(fd, dataOffset, node) {
+  const size = Number(node.size);
+  const offset = Number(node.offset);
+  if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(offset) || offset < 0) {
+    throw new Error('asar 条目缺少有效的 size/offset，无法读取');
+  }
+  const buf = Buffer.alloc(size);
+  let got = 0;
+  while (got < size) {
+    const r = fs.readSync(fd, buf, got, size - got, dataOffset + offset + got);
+    if (r <= 0) throw new Error(`asar 条目读取中断（已读 ${got}/${size}）`);
+    got += r;
+  }
+  return buf;
 }
 
 /**
@@ -138,32 +173,15 @@ export function asarDataStart(pickleSize) {
  * 都可能是**不同版本**，只有 asar 里的才是运行中 Electron 应用加载的那一份。
  */
 export function readAsarEntry(asarPath, entryPath) {
-  const { header, pickleSize } = readAsarHeader(asarPath);
-  const node = findAsarNode(header, entryPath);
-  if (!node || node.files) return null;
-
-  if (node.unpacked === true) {
-    const fallback = path.join(`${asarPath}.unpacked`, entryPath.replace(/^\/+/, ''));
-    return fs.existsSync(fallback) ? fs.readFileSync(fallback) : null;
-  }
-
-  const size = Number(node.size);
-  const offset = Number(node.offset);
-  if (!Number.isFinite(size) || !Number.isFinite(offset)) {
-    throw new Error(`条目 ${entryPath} 缺少 size/offset，无法读取`);
-  }
-
-  const base = asarDataStart(pickleSize);
-  const fd = fs.openSync(asarPath, 'r');
+  const { fd, header, dataOffset } = openAsar(asarPath);
   try {
-    const buf = Buffer.alloc(size);
-    let got = 0;
-    while (got < size) {
-      const r = fs.readSync(fd, buf, got, size - got, base + offset + got);
-      if (r <= 0) throw new Error(`条目 ${entryPath} 读取中断（已读 ${got}/${size}）`);
-      got += r;
+    const node = findAsarNode(header, entryPath);
+    if (!node || node.files) return null;
+    if (node.unpacked === true) {
+      const fallback = path.join(`${asarPath}.unpacked`, entryPath.replace(/^\/+/, ''));
+      return fs.existsSync(fallback) ? fs.readFileSync(fallback) : null;
     }
-    return buf;
+    return readPackedEntry(fd, dataOffset, node);
   } finally {
     fs.closeSync(fd);
   }
@@ -185,26 +203,16 @@ const TEXT_EXT = /\.(m?[jt]s|cjs|json|ya?ml|md|txt|html|css|svg|map|xml|toml|sh|
 export function grepAsarContent(asarPath, pattern, { limit = 20, maxBytes = 4 * 1024 * 1024 } = {}) {
   const raw = pattern instanceof RegExp ? pattern : new RegExp(pattern);
   const re = (raw.global || raw.sticky) ? new RegExp(raw.source, raw.flags.replace(/[gy]/g, '')) : raw;
-  const { header, jsonLen, pickleSize } = readAsarHeader(asarPath);
-  const base = asarDataStart(pickleSize);
+  const { fd, header, dataOffset } = openAsar(asarPath);
   const hits = [];
-  const fd = fs.openSync(asarPath, 'r');
   try {
     for (const { path: entryPath, node } of walkAsar(header)) {
       if (hits.length >= limit) break;
       if (!TEXT_EXT.test(entryPath)) continue;
-      if (node.unpacked === true) continue;
+      if (node.unpacked === true || node.offset === undefined) continue;
       const size = Number(node.size);
       if (!Number.isFinite(size) || size === 0 || size > maxBytes) continue;
-      const buf = Buffer.alloc(size);
-      let got = 0;
-      while (got < size) {
-        const r = fs.readSync(fd, buf, got, size - got, base + Number(node.offset) + got);
-        if (r <= 0) break;
-        got += r;
-      }
-      if (got < size) continue;
-      const text = buf.toString('utf8');
+      const text = readPackedEntry(fd, dataOffset, node).toString('utf8');
       if (!re.test(text)) continue;
       const p = entryPath.replace(/^\//, '');
       const lines = text.split('\n');
@@ -216,7 +224,6 @@ export function grepAsarContent(asarPath, pattern, { limit = 20, maxBytes = 4 * 
   } finally {
     fs.closeSync(fd);
   }
-  void jsonLen;
   return hits;
 }
 

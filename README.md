@@ -25,6 +25,40 @@ deepseek-up-T 就是解决这个：先量化现场，再动手；每次动手前
 
 ---
 
+## 任务评估
+
+独立插件 [dsh-evaluator](plugins/dsh-evaluator/README.md) 支持 Decisions、Chat Completions 和 Responses。
+挂载后可从「设置 → 任务评估」或「设置 → 模型」页底部进入。默认关闭，设置与主模型分开保存。
+选择 OpenRouter 时，点击「加载模型」会同时查询文本和决策目录，可搜索 `raven-1`。
+
+## Harness 44.11.5 隔离验证
+
+在仓库根目录运行 `npm run test:isolated`。需要 Windows 版 Harness、已初始化的 desktop profile、
+Node.js 20+ 和 npm。安装目录由 `DSH_UP_T_INSTALL_DIR` 指定，用户数据目录由 `DSH_HOME` 指定。
+
+命令在临时工作区复制安装包与配置，为自建插件和技能建立临时链接。它从 npm 安装测试用的
+`dshmarket@1.89.1` 和 `dsh-better-sidebar@0.36.0`（原 profile 登记了对应插件时），
+关闭依赖安装脚本。其它本地插件沿用现有依赖目录。随后运行配置预检、构建、安装与回滚演练、
+体检和全套测试，结束后清理临时工作区。
+
+- Agent Teams 使用 `@deepseek-ai/dsh-agent-team`，任务上限为 256。Ralph 需要在
+  `dsh.profile.bundles` 登记 `@deepseek-ai/dsh-experimental-ralph-bundle`。
+- 安装包补丁从当前原版归档提取输入文件。欢迎页保留宿主的脚本和 CSP。
+- `npm test` 直接检查当前环境，依赖已安装的插件、技能链接、基线及原版备份。隔离测试的通过状态仅适用于副本。
+
+## 桌面验收
+
+桌面端 `0.3.0-rc.5` 自带的 Node 位于安装目录的 `resources/runtime/primary-runtime`。
+本项目优先使用该版本，旧安装仍可使用用户目录中的运行时。
+
+1. 启动前运行 `node src/cli.mjs precheck`。核对插件是否能加载，包名不匹配或补丁目标缺失都会使预检失败。
+2. 启动 Harness，等待主窗口的额度面板完成第一次读取，再运行 `node src/cli.mjs accept --scope desktop`。
+3. 在“额度与外观”中检查刷新与开场预览，在“插件”中检查市场、Better Sidebar、billion-context 和 Ralph 的开关。
+
+桌面验收只用匿名 GET 检查本机服务的访问限制，并核对本次进程的就绪记录、两条渲染层握手、适配器和压缩状态、所有者额度请求。
+该命令不会读取账户密钥，也不会提交模型请求。未带范围的 `accept` 另行检查旧版安装包回放、桌面挂件和可直接访问的 HTTP 路由。
+使用桌面插件开场时，欢迎页与原始安装包均可保持不变。
+
 ## 快速开始
 
 ```powershell

@@ -76,10 +76,14 @@ const built = [];
 for (const item of decl.items) {
   if (item.path === undefined) fail(`声明 ${decl.id} 有一条条目没有 path`);
   if (item.source === undefined) fail(`条目 ${item.path} 没有 source`);
-  const src = path.resolve(declDir, item.source);
+  const action = item.action ?? 'replace';
+  const fromArchive = action === 'patch' && item.source === 'archive';
+  const src = fromArchive
+    ? path.join(STAGED_TREE, '.original', item.path)
+    : path.resolve(declDir, item.source);
   const dest = path.join(STAGED_TREE, item.path);
 
-  if (!fs.existsSync(src)) {
+  if (!fromArchive && !fs.existsSync(src)) {
     const hint = item.action === 'patch'
       ? '这是原版素材，从与本脚本 `--from` 同源的那份归档里抽出来\n' +
         '（无升级时 = resources/app.asar.whale-backup 原版备份；升级后 = 新安装包；\n' +
@@ -90,20 +94,17 @@ for (const item of decl.items) {
   }
 
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const action = item.action ?? 'replace';
 
   // action: patch 的 source 是**原版素材**，必须在当前归档里找到一模一样的那一份。
   // 否则就是拿旧版本的原版去改——改出来的文件会**静默丢掉**新版新增的代码，
   // 而且所有锚点仍然命中，patch 会一路声称成功。这是这条链上最危险的一种失败。
   if (action === 'patch') {
-    let current = null;
-    try {
-      current = readAsarEntry(from, item.path);
-    } catch {
-      current = null;
-    }
-    if (current === null || current === undefined) fail(`归档里没有 ${item.path}`);
-    if (!current.equals(fs.readFileSync(src))) {
+    const current = readAsarEntry(from, item.path);
+    if (!current) fail(`归档里没有 ${item.path}`);
+    if (fromArchive) {
+      fs.mkdirSync(path.dirname(src), { recursive: true });
+      fs.writeFileSync(src, current);
+    } else if (!current.equals(fs.readFileSync(src))) {
       fail(
         `原版素材与归档不一致：${src}\n` +
         `  归档里 ${current.length} 字节，素材 ${fs.statSync(src).size} 字节\n` +

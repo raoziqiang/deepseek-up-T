@@ -2,9 +2,8 @@
 //
 // 宿主侧：注入行必须在 apply() 一开头就注册（注入表只收集一次），而且必须是内联 script
 // （script-src 行 404 会拖垮启动）；三条同源路由真的能把包内文件送出去。
-// 渲染侧：在 node:vm 假浏览器里把 assets/splash.js 真跑一遍 —— 启动即出幕布、整条时间线
-// 画完后幕布自己撤掉并留下鲸鱼娘、同一会话里重载不再播放、点击可跳过、右键隐藏、
-// 减动效直接出鲸鱼娘。画布的每个数值参数必须是有限数、半径不得为负（真浏览器里负半径
+// 星空预览：默认不启动第二层动画，手动预览后不留下常驻挂件。
+// 画布的每个数值参数必须是有限数、半径不得为负（真浏览器里负半径
 // 会抛 IndexSizeError，而这段代码在注入行里，没有人接这个异常）。
 
 import assert from 'node:assert/strict';
@@ -118,7 +117,7 @@ await check('鲸鱼娘是带透明通道的 PNG（RGBA），鲸鱼原图在包�
 
 // ── 渲染侧：假浏览器 ─────────────────────────────────────────────
 
-const SOURCE = readFileSync(path.join(PLUGIN, 'assets', 'splash.js'), 'utf8');
+const SOURCE = readFileSync(path.join(PLUGIN, 'assets', 'stars-preview.js'), 'utf8');
 
 function makeBrowser({ reduced = false, session = {}, width = 1280, height = 800, search = '' } = {}) {
   let now = 0;
@@ -220,7 +219,7 @@ function makeBrowser({ reduced = false, session = {}, width = 1280, height = 800
     removeEventListener: (t, cb) => { winListeners[t] = (winListeners[t] ?? []).filter((x) => x !== cb); },
     document: {
       documentElement, head, body, hidden: false, baseURI: 'http://app.test/',
-      currentScript: { src: 'http://app.test' + SCRIPT_PATH },
+      currentScript: { src: 'http://app.test/assets/stars-preview.js' },
       createElement: (tag) => new El(tag),
       getElementById: (id) => byId.get(id) ?? null,
       addEventListener() {}, removeEventListener() {},
@@ -241,79 +240,77 @@ function makeBrowser({ reduced = false, session = {}, width = 1280, height = 800
       await flush();
     }
   };
-  const load = async () => { vm.runInContext(SOURCE, sandbox, { filename: 'splash.js' }); await flush(); };
+  const load = async () => { vm.runInContext(SOURCE, sandbox, { filename: 'stars-preview.js' }); await flush(); };
   const veil = () => body.querySelectorAll('.dshws-veil')[0] ?? null;
-  const girl = () => body.querySelectorAll('.dshws-girl')[0] ?? null;
-  return { sandbox, store, problems, warns, advance, load, veil, girl, flush };
+  return { sandbox, store, problems, warns, advance, load, veil, flush, body, winListeners };
 }
 
 const DURATION = Number(/var DURATION_MS = (\d+)/.exec(SOURCE)?.[1]);
-assert.ok(DURATION > 0, 'splash.js 里找不到 DURATION_MS');
+assert.ok(DURATION > 0, 'stars-preview.js 里找不到 DURATION_MS');
 
-await check('主窗口开场已停用：启动不挂幕布，直接在左下角出鲸鱼娘；零告警', async () => {
-  // 2026-11-02：主窗口开场与欢迎窗口的 cyber splash 叠着播，停用开场、只留鲸鱼娘。
-  assert.match(SOURCE, /var MAIN_INTRO = false/, '开场开关应为关闭');
+await check('默认不挂第二层幕布，不创建常驻挂件，也不加载预览素材', async () => {
   const b = makeBrowser();
   await b.load();
-  await b.advance(50);
-  assert.equal(b.veil(), null, '不该再挂幕布（会和欢迎窗口动画叠着播）');
-  assert.equal(b.store.get('dsh-whale-splash-played'), '1');
-  assert.equal(typeof b.sandbox.DshWhaleSplash.replay, 'function');
-  const g = b.girl();
-  assert.ok(g, '没有鲸鱼娘');
-  assert.equal(parseFloat(g.style.left), 14);
-  const top = parseFloat(g.style.top), h = parseFloat(g.style.height);
-  assert.ok(Math.abs(top + h - (800 - 48)) < 0.5, '鲸鱼娘应坐在左下角、up-T 胶囊上方');
-  assert.ok(g.children[0].src.endsWith('/dsh-whale-splash/whale-girl.png'));
-  await b.advance(DURATION + 400);
-  assert.equal(b.veil(), null);
+  await b.advance(DURATION + 400, 200);
+  assert.equal(b.body.children.length, 0);
+  assert.equal(b.sandbox.DshWhaleSplash.rendererInfo().girlReady, false);
+  assert.equal(b.sandbox.DshWhaleSplash.rendererInfo().whaleReady, false);
+  assert.equal(b.store.size, 0);
+  assert.deepEqual(b.warns, []);
+});
+
+await check('旧会话重载和重复注入不会恢复左下角挂件', async () => {
+  const b = makeBrowser({ session: {
+    'dsh-whale-splash-played': '1',
+    'dsh-whale-girl-hidden': '0',
+    'dsh-whale-girl-pos': '{"x":14,"y":630}',
+  } });
+  await b.load();
+  await b.load();
+  await b.advance(100);
+  assert.equal(b.body.children.length, 0);
+  assert.deepEqual(Object.keys(b.winListeners), []);
+});
+
+await check('手动预览只播放一遍，结束时撤掉整个画布和事件监听', async () => {
+  const b = makeBrowser();
+  await b.load();
+  const player = b.sandbox.DshWhaleSplash;
+  const scene = player.replay();
+  assert.equal(player.replay(), scene);
+  await b.flush();
+  assert.ok(b.veil());
+  assert.equal(b.body.children.length, 1);
+  assert.equal(player.rendererInfo().girlReady, true);
+  await b.advance(DURATION + 400, 200);
+  assert.equal(scene.phase, 'complete');
+  assert.equal(b.body.children.length, 0);
+  assert.equal(b.winListeners.resize.length, 0);
+  assert.equal(b.winListeners.keydown.length, 0);
   assert.deepEqual(b.problems, []);
   assert.deepEqual(b.warns.filter((w) => !w.includes('2D fallback')), []);
 });
 
-await check('同一会话里重载：不再播放，直接出鲸鱼娘', async () => {
-  const b = makeBrowser({ session: { 'dsh-whale-splash-played': '1' } });
+await check('从定帧进入重播并点击跳过，旧幕布和挂件均不残留', async () => {
+  const b = makeBrowser();
   await b.load();
-  await b.advance(50);
-  assert.equal(b.veil(), null);
-  assert.ok(b.girl());
-});
-
-await check('右键隐藏鲸鱼娘并记住（本会话）；双击把她带回来（不重播开场）', async () => {
-  const b = makeBrowser({ session: { 'dsh-whale-splash-played': '1' } });
-  await b.load();
-  await b.advance(50);
-  b.girl().dispatch('contextmenu');
-  assert.equal(b.store.get('dsh-whale-girl-hidden'), '1');
-  await b.advance(600);
-  assert.equal(b.girl(), null);
-  b.sandbox.DshWhaleSplash.replay();
-  await b.advance(100);
-  assert.equal(b.veil(), null, '开场已停用：双击只把鲸鱼娘带回来，不重播开场');
-  assert.ok(b.girl(), '双击后鲸鱼娘回来');
-  assert.equal(b.store.has('dsh-whale-girl-hidden'), false);
+  const player = b.sandbox.DshWhaleSplash;
+  await player.renderAt(0.5);
+  player.replay();
+  await b.flush();
+  assert.equal(b.body.children.length, 1);
+  b.veil().dispatch('pointerdown');
+  await b.advance(DURATION * 0.25, 200);
+  assert.equal(b.body.children.length, 0);
   assert.deepEqual(b.problems, []);
 });
 
-await check('拖动鲸鱼娘会记住位置，下一次落点跟着走', async () => {
-  const b = makeBrowser({ session: { 'dsh-whale-splash-played': '1' } });
-  await b.load();
-  await b.advance(50);
-  const g = b.girl();
-  g.dispatch('pointerdown', { clientX: 40, clientY: 700 });
-  g.dispatch('pointermove', { clientX: 240, clientY: 500 });
-  g.dispatch('pointerup');
-  const saved = JSON.parse(b.store.get('dsh-whale-girl-pos'));
-  assert.equal(saved.x, 214);
-  assert.equal(parseFloat(g.style.left), 214);
-});
-
-await check('减动效：不挂幕布，直接出鲸鱼娘', async () => {
+await check('减少动态效果时手动播放也不会挂载遮罩或挂件', async () => {
   const b = makeBrowser({ reduced: true });
   await b.load();
+  assert.equal(b.sandbox.DshWhaleSplash.replay(), null);
   await b.advance(50);
-  assert.equal(b.veil(), null);
-  assert.ok(b.girl());
+  assert.equal(b.body.children.length, 0);
 });
 
 await check('renderAt 逐点扫过时间线（含极窄与极矮窗口）都画得出来', async () => {

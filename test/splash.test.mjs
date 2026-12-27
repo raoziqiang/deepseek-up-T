@@ -1,11 +1,10 @@
-// deepseek-up-T :: 启动窗口动画（cyber splash）的离线行为级单测
+// deepseek-up-T :: 旧动画离线预览、手动回放与启动隔离测试
 //
 // 2026-11-02 启动动画推倒重来：星海鲸鱼 → 科幻 × 赛博朋克。旧测试绑的是旧契约
 // （window.WhaleSplash、欢迎窗口里的可拖动小鲸鱼），整份重写。
 //
-// 测的是 vendor/whale/materials/ 里的源文件：这几份都是 `action: insert` / `replace`，
-// 构建时**原样**进归档（build.mjs 逐字节核对），所以源文件 = 将要落盘的字节。
-// 如果本机有暂存包，再额外核一遍「暂存包里的就是这一份」（防止拿旧构建去落盘）。
+// vendor/whale/materials/renderer/welcome.html 只用于离线预览。
+// 构建后应保留原版欢迎页，禁止开机自动回放和恢复挂件。
 //
 // 配一个最小的假浏览器（假 2d 上下文 / 可控时钟的 rAF / matchMedia / 计时器），然后真跑：
 //   ① 跨文件契约：welcome.html 的脚本顺序、window.CyberSplash 真的在；
@@ -25,6 +24,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import { readAsarEntry } from '../src/asar.mjs';
+import { resolvePaths } from '../src/paths.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT = path.resolve(HERE, '..');
@@ -188,7 +188,7 @@ function makeWindow({ w = 900, h = 600, reduced = false, withCanvas = true, thro
 
 // ── ① 跨文件契约 ───────────────────────────────────────────────────────
 
-await check('welcome.html：cyber-splash.js → whale-splash.js → welcome.js 依次 defer 加载', () => {
+await check('独立离线预览的 welcome.html 按顺序加载旧动画', () => {
   const html = read('renderer/welcome.html');
   const srcs = [...html.matchAll(/<script src="([^"]+)" defer><\/script>/g)].map((m) => m[1]);
   assert.deepEqual(srcs, ['../lib/welcome/cyber-splash.js', 'whale-splash.js', '../lib/welcome/welcome.js']);
@@ -427,11 +427,16 @@ await check('Replay 失败路径：没有 CyberSplash / 没有画布 / 帧异常
 
 // ── 声明与暂存包 ───────────────────────────────────────────────────────
 
-await check('声明：cyber-splash.js 在条目与语法检查里，条目数 = expect_diff_entries', () => {
+await check('声明保留手动回放，排除旧欢迎页补丁和自动播放脚本', () => {
   const decl = fs.readFileSync(path.join(PROJECT, 'patches', 'T1-whale-splash.yml'), 'utf8');
   const entries = [...decl.matchAll(/^\s+- path: (\S+)/gm)].map((m) => m[1]);
   assert.ok(entries.includes('lib/welcome/cyber-splash.js'));
+  assert.ok(entries.includes('renderer/replay.html'));
+  assert.ok(entries.includes('renderer/replay.js'));
+  assert.ok(!entries.includes('renderer/welcome.html'));
+  assert.doesNotMatch(decl, /renderer\/whale-splash\.js|patch-welcome\.mjs/);
   const expect = Number(/expect_diff_entries:\s*(\d+)/.exec(decl)[1]);
+  assert.equal(expect, 12);
   assert.equal(entries.length, expect);
   assert.match(decl, /syntax_check:[\s\S]*- lib\/welcome\/cyber-splash\.js/);
   for (const m of decl.matchAll(/source: \.\.\/vendor\/whale\/materials\/(\S+)/g)) {
@@ -439,21 +444,29 @@ await check('声明：cyber-splash.js 在条目与语法检查里，条目数 = 
   }
 });
 
-const staged = path.join(PROJECT, 'state', 'staged', 'app.asar');
+const staged = resolvePaths().stagedFile;
 let stagedNote = null;
-await check('暂存包（若有）里的启动动画就是仓库这一份', () => {
+await check('暂存包保留手动回放，不自动播放或恢复旧挂件', () => {
   if (!fs.existsSync(staged)) { stagedNote = `SKIP 没有暂存包 ${staged}（先 node vendor/whale/build.mjs）`; return; }
   for (const [entry, rel] of [
     ['lib/welcome/cyber-splash.js', 'cyber-splash.js'],
-    ['renderer/whale-splash.js', 'renderer/whale-splash.js'],
+    ['renderer/replay.html', 'renderer/replay.html'],
     ['renderer/replay.js', 'renderer/replay.js'],
-    ['renderer/welcome.html', 'renderer/welcome.html'],
   ]) {
     let buf = null;
     try { buf = readAsarEntry(staged, entry); } catch { buf = null; }
     assert.ok(buf, `暂存包里没有 ${entry}：这是旧构建，重新 build 再落盘`);
     assert.ok(buf.equals(fs.readFileSync(path.join(MAT, rel))), `暂存包里的 ${entry} 与仓库不一致：重新 build`);
   }
+  const welcome = readAsarEntry(staged, 'renderer/welcome.html').toString('utf8');
+  assert.match(welcome, /lib\/welcome\/welcome\.js/);
+  assert.doesNotMatch(welcome, /whale-stage|whale-splash\.js|cyber-splash\.js|whale\.css/);
+  assert.equal(readAsarEntry(staged, 'renderer/whale-splash.js'), null);
+  const main = readAsarEntry(staged, 'lib/main.js').toString('utf8');
+  assert.doesNotMatch(main, /bootSplashPlayed|revealCharmAfter|readCharmState\(\)\.enabled/);
+  assert.equal(main.match(/\breplaySplash\(/g)?.length, 2, '仅允许手动菜单和 IPC 回放');
+  assert.equal(main.match(/\bshowCharm\(/g)?.length, 1, '仅允许显式启用挂件');
+  assert.match(main, /if \(enabled\) await showCharm\(\);/);
 });
 
 // ── 汇总 ───────────────────────────────────────────────────────────────
